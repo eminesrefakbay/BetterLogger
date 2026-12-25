@@ -44,10 +44,14 @@ static const uint8_t  BRIGHTS[] = {40, 100, 160, 255};
 #define NB (sizeof(BAUDS) / sizeof(BAUDS[0]))
 #define NI (sizeof(IDLES) / sizeof(IDLES[0]))
 #define NL (sizeof(BRIGHTS) / sizeof(BRIGHTS[0]))
-static uint8_t iBaud = 5, iIdle = 1, iBright = 2;                   // indices into the tables
+static const uint32_t SLEEPS[] = {0, 30000, 60000, 120000, 300000};  // screen off after (ms), 0 = never
+#define NS (sizeof(SLEEPS) / sizeof(SLEEPS[0]))
+static uint8_t iBaud = 5, iIdle = 1, iBright = 2, iSleep = 2;       // indices into the tables
+static bool screenOff = false;                                       // backlight off, BOOT wakes it
+static uint32_t lastActivity = 0;
 static std::atomic<uint32_t> idleCloseMs{3000};
 static bool menuActive = false;
-static uint8_t menuItem = 0;                                         // 0 baud, 1 idle, 2 brightness
+static uint8_t menuItem = 0;                                         // 0 baud, 1 idle, 2 brightness, 3 screen sleep
 static bool menuDirty = false;
 
 static void settingsLoad() {
@@ -55,12 +59,14 @@ static void settingsLoad() {
   iBaud = prefs.getUChar("baud", 5);   if (iBaud >= NB) iBaud = 5;
   iIdle = prefs.getUChar("idle", 1);   if (iIdle >= NI) iIdle = 1;
   iBright = prefs.getUChar("bright", 2); if (iBright >= NL) iBright = 2;
+  iSleep = prefs.getUChar("sleep", 2);   if (iSleep >= NS) iSleep = 2;
   idleCloseMs = IDLES[iIdle];
 }
 static void settingsSave() {
   prefs.putUChar("baud", iBaud);
   prefs.putUChar("idle", iIdle);
   prefs.putUChar("bright", iBright);
+  prefs.putUChar("sleep", iSleep);
 }
 
 static inline uint32_t ringFill() {
@@ -364,6 +370,11 @@ static void hIndex() {
   for (size_t i = 0; i < NI; i++) { s += "<option value=" + String(i) + (i == iIdle ? " selected>" : ">") + String((unsigned long)(IDLES[i] / 1000)) + " s</option>"; }
   s += F("</select></label><label>Screen brightness<select name=bright>");
   for (size_t i = 0; i < NL; i++) { s += "<option value=" + String(i) + (i == iBright ? " selected>" : ">") + String((int)(BRIGHTS[i] * 100 / 255)) + "%</option>"; }
+  s += F("</select></label><label>Screen off after<select name=sleep>");
+  for (size_t i = 0; i < NS; i++) {
+    String t = SLEEPS[i] == 0 ? String("Never") : (SLEEPS[i] < 60000 ? String((unsigned long)(SLEEPS[i] / 1000)) + " s" : String((unsigned long)(SLEEPS[i] / 60000)) + " min");
+    s += "<option value=" + String(i) + (i == iSleep ? " selected>" : ">") + t + "</option>";
+  }
   s += F("</select></label><p style='margin:10px 0 0'><button class=p>Save settings</button></p></form></div>");
 
   // danger zone
@@ -379,10 +390,13 @@ static void hSet() {
     if (b >= 0 && b < (long)NB) iBaud = b;
     if (i >= 0 && i < (long)NI) iIdle = i;
     if (l >= 0 && l < (long)NL) iBright = l;
+    long z = server.arg("sleep").toInt();
+    if (server.hasArg("sleep") && z >= 0 && z < (long)NS) iSleep = z;
     settingsSave();
     Serial1.updateBaudRate(BAUDS[iBaud]);
     idleCloseMs = IDLES[iIdle];
-    lcd.setBrightness(BRIGHTS[iBright]);
+    if (!screenOff) lcd.setBrightness(BRIGHTS[iBright]);
+    lastActivity = millis();
   }
   server.sendHeader("Location", "/?saved=1");
   server.send(303);
@@ -455,12 +469,14 @@ static void drawMenu() {
   spr.drawString("SETTINGS", 6, 4);
   spr.setFont(&lgfx::fonts::Font2);
   char b[48];
-  const char* names[3] = {"FC baud rate", "Close file after", "Brightness"};
-  for (int i = 0; i < 3; i++) {
+  const char* names[4] = {"FC baud rate", "Close file after", "Brightness", "Screen off after"};
+  for (int i = 0; i < 4; i++) {
     if (i == 0) snprintf(b, sizeof(b), "%lu", (unsigned long)BAUDS[iBaud]);
     else if (i == 1) snprintf(b, sizeof(b), "%lu s", (unsigned long)(IDLES[iIdle] / 1000));
-    else snprintf(b, sizeof(b), "%d%%", (int)(BRIGHTS[iBright] * 100 / 255));
-    int y = 40 + i * 28;
+    else if (i == 2) snprintf(b, sizeof(b), "%d%%", (int)(BRIGHTS[iBright] * 100 / 255));
+    else if (SLEEPS[iSleep] == 0) snprintf(b, sizeof(b), "never");
+    else snprintf(b, sizeof(b), "%lu s", (unsigned long)(SLEEPS[iSleep] / 1000));
+    int y = 34 + i * 26;
     bool sel = (i == menuItem);
     if (sel) spr.fillRect(0, y - 3, 320, 24, spr.color565(30, 45, 70));
     spr.setTextColor(sel ? 0xFFFFu : DIM, sel ? spr.color565(30, 45, 70) : BG);
@@ -472,8 +488,8 @@ static void drawMenu() {
   }
   spr.setTextDatum(lgfx::top_left);
   spr.setTextColor(DIM, BG);
-  spr.drawString("Click: change value", 6, 130);
-  spr.drawString("Hold 1 s: next item   Hold 3 s: save", 6, 148);
+  spr.setFont(&lgfx::fonts::Font0);
+  spr.drawString("Click: change value   Hold 1 s: next item   Hold 3 s: save", 6, 152);
   spr.pushSprite(0, 0);
 }
 
@@ -610,9 +626,10 @@ void setup() {
   pinMode(PIN_BOOT, INPUT_PULLUP);
 
   settingsLoad();
+  lastActivity = millis();
   lcd.init();
   lcd.setRotation(1);                       // 320 x 172 landscape
-  lcd.setBrightness(160);
+  lcd.setBrightness(BRIGHTS[iBright]);
   spr.setColorDepth(16);
   spr.setPsram(true);
   spr.createSprite(320, 172);
@@ -649,7 +666,15 @@ void loop() {
   //   normal screen: hold ~1 s and release = Wi-Fi on/off; hold 5 s = settings menu
   //   in the menu:   click = change value; hold 1 s = next item; hold 3 s = save and exit
   bool down = digitalRead(PIN_BOOT) == LOW;
-  if (down && !pressed) { pressed = true; holdDone = false; pressAt = now; }
+  if (down && !pressed) {
+    pressed = true; holdDone = false; pressAt = now;
+    if (screenOff) {                                   // this press only wakes the screen
+      screenOff = false;
+      lcd.setBrightness(BRIGHTS[iBright]);
+      holdDone = true;
+    }
+  }
+  if (down || menuActive) lastActivity = now;
   uint32_t held = pressed ? now - pressAt : 0;
 
   if (menuActive) {
@@ -669,11 +694,12 @@ void loop() {
     pressed = false;
     if (!holdDone) {
       if (menuActive) {
-        if (held >= 1000) menuItem = (menuItem + 1) % 3;            // next item
+        if (held >= 1000) menuItem = (menuItem + 1) % 4;            // next item
         else if (held >= 30) {                                      // change value
           if (menuItem == 0) iBaud = (iBaud + 1) % NB;
           else if (menuItem == 1) iIdle = (iIdle + 1) % NI;
-          else { iBright = (iBright + 1) % NL; lcd.setBrightness(BRIGHTS[iBright]); }
+          else if (menuItem == 2) { iBright = (iBright + 1) % NL; lcd.setBrightness(BRIGHTS[iBright]); }
+          else iSleep = (iSleep + 1) % NS;
         }
       } else if (held >= 800 && held < 5000) {
         if (wifiOn) wifiStop();
@@ -695,7 +721,11 @@ void loop() {
   }
   static uint32_t lastLed = 0;
   if (now - lastLed >= 40) { lastLed = now; ledUpdate(now); }
-  if (now - lastDraw >= 150) {
+  if (!screenOff && SLEEPS[iSleep] && !menuActive && now - lastActivity > SLEEPS[iSleep]) {
+    screenOff = true;
+    lcd.setBrightness(0);
+  }
+  if (!screenOff && now - lastDraw >= 150) {
     lastDraw = now;
     if (menuActive) drawMenu(); else draw(rate);
   }
