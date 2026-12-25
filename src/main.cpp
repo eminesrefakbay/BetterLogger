@@ -154,6 +154,7 @@ static void writerTask(void*) {
   File f;
   bool open = false;
   uint32_t nextIdx = 1, lastFlush = 0, lastTry = 0;
+  if (sdOk) nextIdx = scanNextIndex();     // card was mounted in setup(): continue the numbering after a reboot
   // After an SD error the rest of that stream has no blackbox header, so a file started
   // from it would be unreadable. Discard data until the FC stream pauses (next arm).
   bool needGap = false;
@@ -185,7 +186,9 @@ static void writerTask(void*) {
         continue;
       }
       if (avail >= MIN_START_BYTES) {
-        snprintf(fileName, sizeof(fileName), "/bb_%04lu.bbl", (unsigned long)nextIdx);
+        do {                                              // never overwrite an existing log
+          snprintf(fileName, sizeof(fileName), "/bb_%04lu.bbl", (unsigned long)nextIdx);
+        } while (SD_MMC.exists(fileName) && ++nextIdx);
         f = SD_MMC.open(fileName, FILE_WRITE);
         if (!f) {
           sdErrors++; sdOk = false;
