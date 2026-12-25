@@ -61,6 +61,13 @@ static const uint8_t  BRIGHTS[] = {40, 100, 160, 255};
 #define NL (sizeof(BRIGHTS) / sizeof(BRIGHTS[0]))
 static const uint32_t SLEEPS[] = {0, 30000, 60000, 120000, 300000};  // screen off after (ms), 0 = never
 #define NS (sizeof(SLEEPS) / sizeof(SLEEPS[0]))
+static const uint32_t FLUSHES[] = {2000, 1000, 500};                 // ms between flushes to the SD card
+#define NF (sizeof(FLUSHES) / sizeof(FLUSHES[0]))
+static uint8_t iFlush = 0;
+static std::atomic<uint32_t> flushMs{2000};
+static std::atomic<bool> autoDelete{false};                          // delete the oldest logs when the card is nearly full
+static std::atomic<uint32_t> autoDeleted{0};                         // logs removed that way since boot
+static uint64_t autoDelFreeBytes = (uint64_t)AUTODEL_FREE_MB * 1048576ULL;
 static uint8_t iBaud = 5, iIdle = 1, iBright = 2, iSleep = 2;       // indices into the tables
 static bool screenOff = false;                                       // backlight off, BOOT wakes it
 static uint32_t lastActivity = 0;
@@ -73,6 +80,9 @@ static void settingsLoad() {
   iBright = prefs.getUChar("bright", 2); if (iBright >= NL) iBright = 2;
   iSleep = prefs.getUChar("sleep", 2);   if (iSleep >= NS) iSleep = 2;
   headerCheck = prefs.getUChar("hdr", 1) != 0;
+  iFlush = prefs.getUChar("flush", 0);   if (iFlush >= NF) iFlush = 0;
+  flushMs = FLUSHES[iFlush];
+  autoDelete = prefs.getUChar("autodel", 0) != 0;
   idleCloseMs = IDLES[iIdle];
 }
 static void settingsSave() {
@@ -81,6 +91,8 @@ static void settingsSave() {
   prefs.putUChar("bright", iBright);
   prefs.putUChar("sleep", iSleep);
   prefs.putUChar("hdr", headerCheck.load() ? 1 : 0);
+  prefs.putUChar("flush", iFlush);
+  prefs.putUChar("autodel", autoDelete.load() ? 1 : 0);
 }
 
 static inline uint32_t ringFill() {
@@ -205,10 +217,40 @@ static bool writeChunk(File& f, uint8_t* stage, uint32_t len) {
   return true;
 }
 
+// Delete the lowest-numbered log (bb_NNNN*.bbl with NNNN >= minIdx). False if there is none.
+static bool deleteOldest(uint32_t minIdx) {
+  uint32_t best = 0xFFFFFFFFu;
+  char name[64] = "";
+  File root = SD_MMC.open("/");
+  if (!root) return false;
+  for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+    const char* nm = f.name();
+    const char* p = strrchr(nm, '/'); p = p ? p + 1 : nm;
+    if (strncmp(p, "bb_", 3) == 0 && strstr(p, ".bbl")) {
+      uint32_t n = (uint32_t)atol(p + 3);
+      if (n >= minIdx && n < best) { best = n; snprintf(name, sizeof(name), "/%s", p); }
+    }
+  }
+  root.close();
+  if (best == 0xFFFFFFFFu) return false;
+  DBG("auto-delete %s\n", name);
+  return SD_MMC.remove(name);
+}
+
+// Make room before a new log is opened: delete the oldest logs until enough space is free.
+static void ensureSpace(uint32_t minIdx) {
+  for (int i = 0; i < 200; i++) {
+    uint64_t freeB = SD_MMC.totalBytes() - SD_MMC.usedBytes();
+    if (freeB >= autoDelFreeBytes) return;
+    if (!deleteOldest(minIdx)) return;
+    autoDeleted++;
+  }
+}
+
 static void writerTask(void*) {
   uint8_t* stage = (uint8_t*)heap_caps_malloc(CHUNK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   File f;
-  bool open = false;
+  bool open = false, dirty = false;
   uint32_t nextIdx = 1, lastFlush = 0, lastTry = 0;
   if (sdOk) nextIdx = scanNextIndex();     // card was mounted in setup(): continue the numbering after a reboot
   // After an SD error the rest of that stream has no blackbox header, so a file started
@@ -287,6 +329,7 @@ static void writerTask(void*) {
         while (o && tag[o - 1] == '_') o--;
         tag[o] = 0;
       }
+      if (autoDelete.load()) ensureSpace(0);
       {
         do {                                              // never overwrite an existing log
           if (tag[0]) snprintf(fileName, sizeof(fileName), "/bb_%04lu_%s.bbl", (unsigned long)nextIdx, tag);
@@ -301,6 +344,7 @@ static void writerTask(void*) {
         nextIdx++;
         DBG("open %s\n", fileName);
         fileBytes = 0;
+        dirty = false;
         open = true;
         logging = true;
         lastFlush = millis();
@@ -308,13 +352,23 @@ static void writerTask(void*) {
       continue;
     }
 
-    if (avail >= CHUNK_BYTES) {
-      if (!writeChunk(f, stage, CHUNK_BYTES)) {
+    uint32_t want = CHUNK_BYTES - (fileBytes.load() % CHUNK_BYTES);   // after a partial write, realign to 16 KB
+    if (avail >= want) {
+      if (!writeChunk(f, stage, want)) {
         sdErrors++; f.close(); open = false; logging = false; sdOk = false; needGap = true;
         continue;
       }
-      if (millis() - lastFlush > 2000) { f.flush(); lastFlush = millis(); }
+      dirty = true;
+      if (millis() - lastFlush > flushMs.load()) { f.flush(); lastFlush = millis(); dirty = false; }
       continue;                       // keep draining without sleeping
+    }
+    if ((avail > 0 || dirty) && millis() - lastFlush > flushMs.load()) {   // flush what we have, even a partial chunk
+      if (avail > 0 && !writeChunk(f, stage, avail)) {
+        sdErrors++; f.close(); open = false; logging = false; sdOk = false; needGap = true;
+        continue;
+      }
+      f.flush(); lastFlush = millis(); dirty = false;
+      continue;
     }
 
     if (millis() - lastRxMs.load() > idleCloseMs.load()) {
@@ -346,9 +400,36 @@ static void writerTask(void*) {
 #define SELFTEST_BYTES 120000000UL      // 10 min at 200 kB/s
 #endif
 static inline uint8_t patt(uint32_t i) { return (uint8_t)(i * 31u + (i >> 8) * 7u + 5u); }
+// Auto-delete: three 8 MB dummy logs (numbers 901-903, so real logs are never touched), then ask for
+// 12 MB more free space than there is now: the two oldest dummies must go, the newest must stay.
+static bool selftestAutoDelete() {
+  static uint8_t z[4096];
+  const char* names[3] = {"/bb_0901.bbl", "/bb_0902.bbl", "/bb_0903.bbl"};
+  for (int i = 0; i < 3; i++) {
+    File f = SD_MMC.open(names[i], FILE_WRITE);
+    if (!f) { Serial.println("autodelete: cannot create dummy"); return false; }
+    for (int k = 0; k < 2048; k++) f.write(z, sizeof(z));
+    f.close();
+  }
+  uint64_t freeNow = SD_MMC.totalBytes() - SD_MMC.usedBytes();
+  uint64_t saved = autoDelFreeBytes;
+  autoDelFreeBytes = freeNow + 12ULL * 1048576ULL;
+  uint32_t before = autoDeleted.load();
+  ensureSpace(901);
+  autoDelFreeBytes = saved;
+  bool ok = !SD_MMC.exists(names[0]) && !SD_MMC.exists(names[1]) && SD_MMC.exists(names[2]) &&
+            autoDeleted.load() - before == 2;
+  Serial.printf("autodelete: removed %lu (expected 2), 0901 gone=%d 0902 gone=%d 0903 kept=%d\n",
+                (unsigned long)(autoDeleted.load() - before), !SD_MMC.exists(names[0]), !SD_MMC.exists(names[1]), SD_MMC.exists(names[2]));
+  SD_MMC.remove(names[0]); SD_MMC.remove(names[1]); SD_MMC.remove(names[2]);
+  Serial.println(ok ? "AUTODELETE PASS" : "AUTODELETE FAIL");
+  return ok;
+}
+
 static void selftestTask(void*) {
   vTaskDelay(4000);
   Serial.println("SELFTEST start");
+  selftestAutoDelete();
   static uint8_t buf[SELFTEST_CHUNK];
   uint32_t sent = 0;
   uint32_t t0 = millis();
@@ -435,6 +516,7 @@ static void hIndex() {
   s += fmtSize(used) + " used of " + fmtSize(tot) + " (" + pct + "%)</p></div>";
 
   s += F("<div class=card><h2>Last session</h2>");
+  s += "<div class=row><b>Logs auto-deleted (since boot)</b><span>" + String((unsigned long)autoDeleted.load()) + "</span></div>";
   s += "<div class=row><b>Firmware</b><span>" + String(fwInfo[0] ? fwInfo : "-") + "</span></div>";
   s += "<div class=row><b>Craft name</b><span>" + String(craftName[0] ? craftName : "-") + "</span></div>";
   s += "<div class=row><b>Dropped bytes</b><span>" + String((unsigned long)dropped.load()) + "</span></div>";
@@ -476,6 +558,13 @@ static void hIndex() {
     s += "<option value=" + String(i) + (i == iSleep ? " selected>" : ">") + t + "</option>";
   }
 #endif
+  s += F("</select></label><label>Flush to SD card every<select name=flush>");
+  for (size_t i = 0; i < NF; i++) { s += "<option value=" + String(i) + (i == iFlush ? " selected>" : ">") + (FLUSHES[i] >= 1000 ? String((unsigned long)(FLUSHES[i] / 1000)) + " s" : String("0.5 s")) + (i == 0 ? " (default)" : "") + "</option>"; }
+  s += F("</select></label><label>When the card is nearly full<select name=autodel><option value=0");
+  s += autoDelete ? "" : " selected";
+  s += F(">Keep all logs</option><option value=1");
+  s += autoDelete ? " selected" : "";
+  s += ">Delete oldest logs (under " + String((unsigned long)AUTODEL_FREE_MB) + " MB free)</option>";
   s += F("</select></label><label>Header check (only log real blackbox streams)<select name=hdr><option value=1");
   s += headerCheck ? " selected" : "";
   s += F(">On</option><option value=0");
@@ -496,6 +585,9 @@ static void hSet() {
     if (i >= 0 && i < (long)NI) iIdle = i;
     if (l >= 0 && l < (long)NL) iBright = l;
     if (server.hasArg("hdr")) headerCheck = server.arg("hdr") == "1";
+    long fl = server.arg("flush").toInt();
+    if (server.hasArg("flush") && fl >= 0 && fl < (long)NF) { iFlush = fl; flushMs = FLUSHES[iFlush]; }
+    if (server.hasArg("autodel")) autoDelete = server.arg("autodel") == "1";
     long z = server.arg("sleep").toInt();
     if (server.hasArg("sleep") && z >= 0 && z < (long)NS) iSleep = z;
     settingsSave();
@@ -719,6 +811,7 @@ void setup() {
 #endif
 #ifdef SELFTEST
   headerCheck = false;                      // the generator sends a bare pattern
+  flushMs = 500;                            // exercise the fast flush path
 #endif
   lastActivity = millis();
 #if HAS_DISPLAY

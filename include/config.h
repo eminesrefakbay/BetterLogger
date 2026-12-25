@@ -34,6 +34,7 @@
 #define CHUNK_BYTES     16384UL             // SD write size
 #define MIN_START_BYTES 64UL                // ignore line noise below this
 #define MIN_KEEP_BYTES  4096UL              // files smaller than this are deleted
+#define AUTODEL_FREE_MB 512UL              // "delete oldest" setting: keep at least this much free space (about 40 min at 200 kB/s)
 
 // ---- Wi-Fi download (hold BOOT) ------------------------------------------
 #define WIFI_SSID       "BBLOG"
