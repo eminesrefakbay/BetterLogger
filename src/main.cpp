@@ -1,0 +1,680 @@
+// FC blackbox logger: UART in -> 1 MB PSRAM ring -> 16 KB aligned writes to SD (4-bit SDMMC).
+#include <Arduino.h>
+#define protected public          // SD_MMC keeps its sdmmc_card_t* protected; needed for formatting
+#include <SD_MMC.h>
+#undef protected
+#include <ff.h>
+#include <diskio_sdmmc.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <atomic>
+#include <vector>
+#include <driver/gpio.h>
+#include <Preferences.h>
+#include "config.h"
+#include "lgfx_cfg.h"
+
+static LGFX lcd;
+static LGFX_Sprite spr(&lcd);
+static WebServer server(80);
+
+// ---- shared state ----------------------------------------------------------
+static uint8_t* ring = nullptr;
+static std::atomic<uint32_t> head{0}, tail{0};          // indices in [0, RING_BYTES)
+static std::atomic<uint32_t> dropped{0};                // bytes lost to a full ring
+static std::atomic<uint32_t> rxTotal{0};                // wraps, only deltas are used
+static std::atomic<uint32_t> lastRxMs{0};
+static std::atomic<uint32_t> maxFillPct{0};
+static std::atomic<uint32_t> fileBytes{0};
+static std::atomic<uint32_t> sdErrors{0};
+static std::atomic<bool> sdOk{false};
+static std::atomic<bool> logging{false};
+static std::atomic<bool> formatting{false};            // SD format in progress: writer stays off the card
+static std::atomic<bool> rescanIdx{false};             // writer must recompute the next file number
+static char fileName[32] = "";
+static uint64_t cardMB = 0;
+
+// ---- settings (kept in flash, changed from the BOOT-button menu) ----------------
+static Preferences prefs;
+static const uint32_t BAUDS[] = {115200, 230400, 250000, 460800, 921600, 1000000, 1500000, 2000000, 2470000};
+static const uint32_t IDLES[] = {2000, 3000, 5000, 10000};          // ms without data -> close file
+static const uint8_t  BRIGHTS[] = {40, 100, 160, 255};
+#define NB (sizeof(BAUDS) / sizeof(BAUDS[0]))
+#define NI (sizeof(IDLES) / sizeof(IDLES[0]))
+#define NL (sizeof(BRIGHTS) / sizeof(BRIGHTS[0]))
+static uint8_t iBaud = 5, iIdle = 1, iBright = 2;                   // indices into the tables
+static std::atomic<uint32_t> idleCloseMs{3000};
+static bool menuActive = false;
+static uint8_t menuItem = 0;                                         // 0 baud, 1 idle, 2 brightness
+static bool menuDirty = false;
+
+static void settingsLoad() {
+  prefs.begin("bblog", false);
+  iBaud = prefs.getUChar("baud", 5);   if (iBaud >= NB) iBaud = 5;
+  iIdle = prefs.getUChar("idle", 1);   if (iIdle >= NI) iIdle = 1;
+  iBright = prefs.getUChar("bright", 2); if (iBright >= NL) iBright = 2;
+  idleCloseMs = IDLES[iIdle];
+}
+static void settingsSave() {
+  prefs.putUChar("baud", iBaud);
+  prefs.putUChar("idle", iIdle);
+  prefs.putUChar("bright", iBright);
+}
+
+static inline uint32_t ringFill() {
+  uint32_t h = head.load(std::memory_order_acquire);
+  uint32_t t = tail.load(std::memory_order_acquire);
+  return (h + RING_BYTES - t) % RING_BYTES;
+}
+
+// ---- SD ---------------------------------------------------------------------
+static bool sdMount() {
+  SD_MMC.setPins(PIN_SD_CLK, PIN_SD_CMD, PIN_SD_D0, PIN_SD_D1, PIN_SD_D2, PIN_SD_D3);
+  bool ok = SD_MMC.begin("/sdcard", false, false, SDMMC_FREQ_HIGHSPEED);   // 4-bit
+  if (!ok) {
+    SD_MMC.end();
+    SD_MMC.setPins(PIN_SD_CLK, PIN_SD_CMD, PIN_SD_D0, PIN_SD_D1, PIN_SD_D2, PIN_SD_D3);
+    ok = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_DEFAULT);        // 1-bit fallback
+  }
+  if (!ok || SD_MMC.cardType() == CARD_NONE) return false;
+  cardMB = SD_MMC.cardSize() / (1024ULL * 1024ULL);
+  return true;
+}
+
+static uint32_t scanNextIndex() {
+  uint32_t mx = 0;
+  File root = SD_MMC.open("/");
+  if (!root) return 1;
+  for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+    const char* p = strstr(f.name(), "bb_");
+    if (p) { uint32_t n = (uint32_t)atol(p + 3); if (n > mx) mx = n; }
+  }
+  root.close();
+  return mx + 1;
+}
+
+// ---- ring producer (UART reader, or the self-test generator) ---------------------------
+static void pushBytes(const uint8_t* tmp, size_t k) {
+  if (millis() - lastRxMs.load() > idleCloseMs.load()) {   // first data after a pause: new session
+    dropped.store(0);
+    maxFillPct.store(0);
+  }
+  uint32_t h = head.load(std::memory_order_relaxed);
+  uint32_t t = tail.load(std::memory_order_acquire);
+  uint32_t fill = (h + RING_BYTES - t) % RING_BYTES;
+  uint32_t freeB = RING_BYTES - 1 - fill;
+  size_t n = k;
+  if (n > freeB) { dropped += (uint32_t)(n - freeB); n = freeB; }
+  if (n) {
+    size_t first = RING_BYTES - h; if (first > n) first = n;
+    memcpy(ring + h, tmp, first);
+    if (n > first) memcpy(ring, tmp + first, n - first);
+    head.store((h + n) % RING_BYTES, std::memory_order_release);
+    uint32_t pct = (uint32_t)(((uint64_t)(fill + n) * 100) / RING_BYTES);
+    if (pct > maxFillPct.load()) maxFillPct.store(pct);
+  }
+  rxTotal += (uint32_t)k;
+  lastRxMs.store(millis());
+}
+
+// ---- UART reader (core 1, high priority) ---------------------------------------
+static void readerTask(void*) {
+  static uint8_t tmp[1024];
+  for (;;) {
+    int avail = Serial1.available();
+    while (avail > 0) {
+      size_t k = avail > (int)sizeof(tmp) ? sizeof(tmp) : (size_t)avail;
+      k = Serial1.readBytes(tmp, k);
+      if (k == 0) break;
+      pushBytes(tmp, k);
+      avail = Serial1.available();
+    }
+    vTaskDelay(1);
+  }
+}
+
+// ---- SD writer (core 0) ------------------------------------------------------------
+static bool writeChunk(File& f, uint8_t* stage, uint32_t len) {
+  uint32_t t = tail.load(std::memory_order_relaxed);
+  uint32_t first = RING_BYTES - t; if (first > len) first = len;
+  memcpy(stage, ring + t, first);
+  if (len > first) memcpy(stage + first, ring, len - first);
+  if (f.write(stage, len) != len) return false;
+  tail.store((t + len) % RING_BYTES, std::memory_order_release);
+  fileBytes += len;
+  return true;
+}
+
+static void writerTask(void*) {
+  uint8_t* stage = (uint8_t*)heap_caps_malloc(CHUNK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  File f;
+  bool open = false;
+  uint32_t nextIdx = 1, lastFlush = 0, lastTry = 0;
+  // After an SD error the rest of that stream has no blackbox header, so a file started
+  // from it would be unreadable. Discard data until the FC stream pauses (next arm).
+  bool needGap = false;
+
+  for (;;) {
+    if (!sdOk) {
+      if (millis() - lastTry > 2000) {
+        lastTry = millis();
+        SD_MMC.end();
+        if (sdMount()) { nextIdx = scanNextIndex(); sdOk = true; }
+      }
+      vTaskDelay(100);
+      continue;
+    }
+
+    uint32_t avail = ringFill();
+
+    if (!open && (formatting || rescanIdx)) {
+      if (!formatting) { nextIdx = scanNextIndex(); rescanIdx = false; }
+      vTaskDelay(20);
+      continue;
+    }
+
+    if (!open) {
+      if (needGap) {
+        tail.store(head.load(std::memory_order_acquire), std::memory_order_release);
+        if (millis() - lastRxMs.load() > idleCloseMs.load()) needGap = false;
+        else vTaskDelay(10);
+        continue;
+      }
+      if (avail >= MIN_START_BYTES) {
+        snprintf(fileName, sizeof(fileName), "/bb_%04lu.bbl", (unsigned long)nextIdx);
+        f = SD_MMC.open(fileName, FILE_WRITE);
+        if (!f) {
+          sdErrors++; sdOk = false;
+          if (dropped.load() > 0) needGap = true;      // stream start already lost
+          continue;
+        }
+        nextIdx++;
+        fileBytes = 0;
+        open = true;
+        logging = true;
+        lastFlush = millis();
+      } else {
+        vTaskDelay(10);
+      }
+      continue;
+    }
+
+    if (avail >= CHUNK_BYTES) {
+      if (!writeChunk(f, stage, CHUNK_BYTES)) {
+        sdErrors++; f.close(); open = false; logging = false; sdOk = false; needGap = true;
+        continue;
+      }
+      if (millis() - lastFlush > 2000) { f.flush(); lastFlush = millis(); }
+      continue;                       // keep draining without sleeping
+    }
+
+    if (millis() - lastRxMs.load() > idleCloseMs.load()) {
+      bool good = true;
+      while ((avail = ringFill()) > 0) {
+        uint32_t n = avail > CHUNK_BYTES ? CHUNK_BYTES : avail;
+        if (!writeChunk(f, stage, n)) { good = false; break; }
+      }
+      f.flush();
+      uint32_t sz = fileBytes.load();
+      f.close();
+      open = false;
+      logging = false;
+      if (!good) { sdErrors++; sdOk = false; needGap = true; }
+      else if (sz < MIN_KEEP_BYTES) SD_MMC.remove(fileName);   // line noise, not a log
+      continue;
+    }
+    vTaskDelay(5);
+  }
+}
+
+#ifdef SELFTEST
+// Feeds SELFTEST_BYTES of a known pattern at ~100 kB/s, then reads the file back and checks it.
+#ifndef SELFTEST_BYTES
+#define SELFTEST_BYTES 120000000UL      // 20 min at 100 kB/s
+#endif
+static inline uint8_t patt(uint32_t i) { return (uint8_t)(i * 31u + (i >> 8) * 7u + 5u); }
+static void selftestTask(void*) {
+  vTaskDelay(4000);
+  Serial.println("SELFTEST start");
+  static uint8_t buf[1000];
+  uint32_t sent = 0;
+  uint32_t t0 = millis();
+  while (sent < SELFTEST_BYTES) {
+    for (int i = 0; i < 1000; i++) buf[i] = patt(sent + i);
+    pushBytes(buf, 1000);
+    sent += 1000;
+    vTaskDelay(10);
+    if (sent % 6000000 == 0) Serial.printf("  %lu s: sent %lu, peak %lu%%, dropped %lu, file %lu B, sdErr %lu\n",
+                                           (unsigned long)((millis() - t0) / 1000), (unsigned long)sent,
+                                           (unsigned long)maxFillPct.load(), (unsigned long)dropped.load(),
+                                           (unsigned long)fileBytes.load(), (unsigned long)sdErrors.load());
+  }
+  Serial.printf("sent %lu bytes in %lu ms, dropped %lu\n", (unsigned long)sent, (unsigned long)(millis() - t0),
+                (unsigned long)dropped.load());
+  while (logging || millis() - lastRxMs.load() < idleCloseMs.load() + 1500) vTaskDelay(100);
+  Serial.printf("file %s written %lu B, sdErrors %lu\n", fileName, (unsigned long)fileBytes.load(), (unsigned long)sdErrors.load());
+  File f = SD_MMC.open(fileName, FILE_READ);
+  if (!f) { Serial.println("SELFTEST FAIL: cannot open file"); vTaskDelete(nullptr); }
+  uint32_t size = f.size(), bad = 0, pos = 0, firstBad = 0xFFFFFFFF;
+  static uint8_t rb[4096];
+  while (f.available()) {
+    int n = f.read(rb, sizeof(rb));
+    if (n <= 0) break;
+    for (int i = 0; i < n; i++, pos++) if (rb[i] != patt(pos)) { if (!bad) firstBad = pos; bad++; }
+  }
+  f.close();
+  bool pass = size == SELFTEST_BYTES - dropped.load() && bad == 0 && dropped.load() == 0;
+  Serial.printf("readback: size %lu (expected %lu), mismatches %lu (first at %lu)\n", (unsigned long)size,
+                (unsigned long)SELFTEST_BYTES, (unsigned long)bad, (unsigned long)firstBad);
+  if (pass) SD_MMC.remove(fileName);                    // keep the card clean
+  Serial.println(pass ? "SELFTEST PASS" : "SELFTEST FAIL");
+  vTaskDelete(nullptr);
+}
+#endif
+
+// ---- Wi-Fi file download ------------------------------------------------------------
+static bool wifiOn = false;
+
+static bool nameOk(const String& n) {
+  return n.startsWith("/bb_") && n.endsWith(".bbl") && n.indexOf("..") < 0 && n.length() < 28;
+}
+
+static const char PAGE_CSS[] PROGMEM = R"CSS(
+:root{--bg:#0b0f17;--card:#131a26;--line:#223049;--fg:#e8eef8;--dim:#8a99b3;--acc:#4da3ff;--ok:#3ddc84;--bad:#ff5a4d}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,Segoe UI,Roboto,sans-serif}
+.w{max-width:680px;margin:0 auto;padding:16px}
+h1{font-size:20px;margin:6px 0 2px}h1 small{color:var(--dim);font-weight:400;font-size:13px;margin-left:6px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin:14px 0}
+.card h2{margin:0 0 12px;font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
+.bar{height:10px;background:#1c2638;border-radius:6px;overflow:hidden}.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),#7fe0ff)}
+.row{display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--line)}.row:first-of-type{border-top:0}
+.row b{flex:1;word-break:break-all}.row span{color:var(--dim);font-size:13px}
+a.b,button{display:inline-block;background:#1d2a40;color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:7px 12px;font:inherit;font-size:13px;text-decoration:none;cursor:pointer}
+a.b:hover,button:hover{border-color:var(--acc)}a.d{color:var(--bad)}button.p{background:var(--acc);border-color:var(--acc);color:#04101f;font-weight:600;padding:9px 18px}
+label{display:flex;justify-content:space-between;align-items:center;padding:8px 0;gap:12px}
+select{background:#1d2a40;color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:inherit;min-width:140px}
+.dz{border-color:#4a2330}.dz h2{color:var(--bad)}.t{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ok);color:#04140a;padding:9px 18px;border-radius:20px;font-weight:600}
+.e{color:var(--dim);text-align:center;padding:14px 0}
+)CSS";
+
+static String fmtSize(uint64_t b) {
+  char t[24];
+  if (b >= 1073741824ULL) snprintf(t, sizeof(t), "%.2f GB", b / 1073741824.0);
+  else if (b >= 1048576ULL) snprintf(t, sizeof(t), "%.1f MB", b / 1048576.0);
+  else snprintf(t, sizeof(t), "%lu KB", (unsigned long)(b / 1024));
+  return String(t);
+}
+
+static void hIndex() {
+  String s;
+  s.reserve(7000);
+  s += F("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Blackbox Logger</title><style>");
+  s += FPSTR(PAGE_CSS);
+  s += F("</style><div class=w><h1>Blackbox Logger<small>INAV</small></h1>");
+
+  // storage
+  uint64_t tot = SD_MMC.totalBytes(), used = SD_MMC.usedBytes();
+  int pct = tot ? (int)(used * 100 / tot) : 0;
+  s += F("<div class=card><h2>Storage</h2><div class=bar><i style='width:");
+  s += pct;
+  s += F("%'></i></div><p style='margin:8px 0 0;color:var(--dim)'>");
+  s += fmtSize(used) + " used of " + fmtSize(tot) + " (" + pct + "%)</p></div>";
+
+  // logs, newest first
+  std::vector<String> rows;
+  File root = SD_MMC.open("/");
+  if (root) {
+    for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+      String n = f.name();
+      if (!n.startsWith("/")) n = "/" + n;
+      if (!nameOk(n)) continue;
+      String r = "<div class=row><b>" + n.substring(1) + "</b><span>" + fmtSize(f.size()) +
+                 "</span><a class=b href='/dl?f=" + n + "'>Download</a><a class='b d' href='/rm?f=" + n +
+                 "' onclick=\"return confirm('Delete " + n.substring(1) + "?')\">Delete</a></div>";
+      rows.push_back(r);
+    }
+    root.close();
+  }
+  s += F("<div class=card><h2>Logs</h2>");
+  if (rows.empty()) s += F("<div class=e>No logs yet</div>");
+  for (int i = (int)rows.size() - 1; i >= 0; i--) s += rows[i];
+  s += F("</div>");
+
+  // settings
+  s += F("<div class=card><h2>Settings</h2><form action=/set><label>FC baud rate<select name=baud>");
+  for (size_t i = 0; i < NB; i++) { s += "<option value=" + String(i) + (i == iBaud ? " selected>" : ">") + String((unsigned long)BAUDS[i]) + "</option>"; }
+  s += F("</select></label><label>Close file after no data<select name=idle>");
+  for (size_t i = 0; i < NI; i++) { s += "<option value=" + String(i) + (i == iIdle ? " selected>" : ">") + String((unsigned long)(IDLES[i] / 1000)) + " s</option>"; }
+  s += F("</select></label><label>Screen brightness<select name=bright>");
+  for (size_t i = 0; i < NL; i++) { s += "<option value=" + String(i) + (i == iBright ? " selected>" : ">") + String((int)(BRIGHTS[i] * 100 / 255)) + "%</option>"; }
+  s += F("</select></label><p style='margin:10px 0 0'><button class=p>Save settings</button></p></form></div>");
+
+  // danger zone
+  s += F("<div class='card dz'><h2>Danger zone</h2><a class='b d' href='/format?ok=yes' onclick=\"return confirm('Erase ALL data on the SD card?') && confirm('Really format? This cannot be undone.')\">Format SD card</a></div>");
+  if (server.hasArg("saved")) s += F("<div class=t id=t>Saved</div><script>setTimeout(function(){document.getElementById('t').remove()},2500)</script>");
+  s += F("</div>");
+  server.send(200, "text/html", s);
+}
+
+static void hSet() {
+  if (!logging) {
+    long b = server.arg("baud").toInt(), i = server.arg("idle").toInt(), l = server.arg("bright").toInt();
+    if (b >= 0 && b < (long)NB) iBaud = b;
+    if (i >= 0 && i < (long)NI) iIdle = i;
+    if (l >= 0 && l < (long)NL) iBright = l;
+    settingsSave();
+    Serial1.updateBaudRate(BAUDS[iBaud]);
+    idleCloseMs = IDLES[iIdle];
+    lcd.setBrightness(BRIGHTS[iBright]);
+  }
+  server.sendHeader("Location", "/?saved=1");
+  server.send(303);
+}
+
+static void hDownload() {
+  String n = server.arg("f");
+  if (!nameOk(n)) { server.send(400, "text/plain", "bad name"); return; }
+  File f = SD_MMC.open(n, FILE_READ);
+  if (!f) { server.send(404, "text/plain", "not found"); return; }
+  server.sendHeader("Content-Disposition", "attachment; filename=" + n.substring(1));
+  server.streamFile(f, "application/octet-stream");
+  f.close();
+}
+
+static void hFormat() {
+  if (logging || server.arg("ok") != "yes") { server.sendHeader("Location", "/"); server.send(303); return; }
+  formatting = true;
+  vTaskDelay(100);                                   // let the writer settle
+  // f_mkfs invalidates the mounted volume; FatFs remounts it on the next access.
+  bool okFmt = false;
+  if (SD_MMC._card) {
+    char drv[3] = {(char)('0' + ff_diskio_get_pdrv_card(SD_MMC._card)), ':', 0};
+    uint8_t* work = (uint8_t*)malloc(4096);
+    if (work) { okFmt = f_mkfs(drv, FM_ANY | FM_SFD, 0, work, 4096) == FR_OK; free(work); }
+  }
+  esp_err_t r = okFmt ? ESP_OK : ESP_FAIL;
+  rescanIdx = true;
+  formatting = false;
+  if (r != ESP_OK) sdErrors++;
+  server.send(200, "text/html", r == ESP_OK
+    ? F("<meta name=viewport content='width=device-width'><body style='font-family:sans-serif'>SD card formatted. <a href='/'>Back</a>")
+    : F("<meta name=viewport content='width=device-width'><body style='font-family:sans-serif'>Format FAILED. <a href='/'>Back</a>"));
+}
+
+static void hRemove() {
+  String n = server.arg("f");
+  if (nameOk(n)) SD_MMC.remove(n);
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+static void wifiStart() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(WIFI_SSID, WIFI_PASS);
+  server.on("/", hIndex);
+  server.on("/dl", hDownload);
+  server.on("/rm", hRemove);
+  server.on("/set", hSet);
+  server.on("/format", hFormat);
+  server.begin();
+  wifiOn = true;
+}
+
+static void wifiStop() {
+  server.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+  wifiOn = false;
+}
+
+// ---- Display ---------------------------------------------------------------------------
+static void drawMenu() {
+  const uint16_t BG = spr.color565(8, 12, 20), DIM = spr.color565(140, 150, 165),
+                 AMBER = spr.color565(255, 190, 40), GREEN = spr.color565(60, 220, 120);
+  spr.fillSprite(BG);
+  spr.setTextDatum(lgfx::top_left);
+  spr.setFont(&lgfx::fonts::Font4);
+  spr.setTextColor(AMBER, BG);
+  spr.drawString("SETTINGS", 6, 4);
+  spr.setFont(&lgfx::fonts::Font2);
+  char b[48];
+  const char* names[3] = {"FC baud rate", "Close file after", "Brightness"};
+  for (int i = 0; i < 3; i++) {
+    if (i == 0) snprintf(b, sizeof(b), "%lu", (unsigned long)BAUDS[iBaud]);
+    else if (i == 1) snprintf(b, sizeof(b), "%lu s", (unsigned long)(IDLES[iIdle] / 1000));
+    else snprintf(b, sizeof(b), "%d%%", (int)(BRIGHTS[iBright] * 100 / 255));
+    int y = 40 + i * 28;
+    bool sel = (i == menuItem);
+    if (sel) spr.fillRect(0, y - 3, 320, 24, spr.color565(30, 45, 70));
+    spr.setTextColor(sel ? 0xFFFFu : DIM, sel ? spr.color565(30, 45, 70) : BG);
+    spr.setTextDatum(lgfx::top_left);
+    spr.drawString(names[i], 10, y);
+    spr.setTextDatum(lgfx::top_right);
+    spr.setTextColor(sel ? GREEN : DIM, sel ? spr.color565(30, 45, 70) : BG);
+    spr.drawString(b, 310, y);
+  }
+  spr.setTextDatum(lgfx::top_left);
+  spr.setTextColor(DIM, BG);
+  spr.drawString("Click: change value", 6, 130);
+  spr.drawString("Hold 1 s: next item   Hold 3 s: save", 6, 148);
+  spr.pushSprite(0, 0);
+}
+
+static void chip(int x, int w, const char* label, const char* val, uint16_t col) {
+  const uint16_t PANEL = spr.color565(18, 26, 40), DIM = spr.color565(120, 135, 160);
+  spr.fillRoundRect(x, 122, w, 32, 6, PANEL);
+  spr.setFont(&lgfx::fonts::Font0);
+  spr.setTextColor(DIM, PANEL);
+  spr.setTextDatum(lgfx::top_left);
+  spr.drawString(label, x + 8, 126);
+  spr.setFont(&lgfx::fonts::Font2);
+  spr.setTextColor(col, PANEL);
+  spr.drawString(val, x + 8, 136);
+}
+
+static void draw(uint32_t rateBps) {
+  const uint16_t BG = spr.color565(8, 12, 20), FG = 0xFFFFu, DIM = spr.color565(120, 135, 160),
+                 HDR = spr.color565(16, 24, 38), TRACK = spr.color565(26, 36, 54);
+  const uint16_t GREEN = spr.color565(60, 220, 120), RED = spr.color565(255, 70, 60),
+                 AMBER = spr.color565(255, 190, 40), BLUE = spr.color565(80, 170, 255);
+  spr.fillSprite(BG);
+
+  // header band
+  spr.fillRect(0, 0, 320, 22, HDR);
+  spr.fillRect(0, 22, 320, 1, spr.color565(34, 48, 73));
+  spr.setTextDatum(lgfx::middle_left);
+  spr.setFont(&lgfx::fonts::Font2);
+  spr.setTextColor(FG, HDR);
+  spr.drawString("BLACKBOX LOGGER", 8, 11);
+  spr.setTextDatum(lgfx::middle_right);
+  spr.setTextColor(DIM, HDR);
+  char b[64];
+  snprintf(b, sizeof(b), "%lu baud", (unsigned long)BAUDS[iBaud]);
+  spr.drawString(b, 312, 11);
+
+  // status
+  const char* st; uint16_t col;
+  if (!sdOk) { st = "NO SD CARD"; col = RED; }
+  else if (logging) { st = "LOGGING"; col = GREEN; }
+  else if (wifiOn) { st = "WI-FI DOWNLOAD"; col = BLUE; }
+  else { st = "WAITING FOR FC"; col = AMBER; }
+  bool pulse = logging && ((millis() / 400) & 1);
+  spr.fillCircle(16, 44, 7, col);
+  if (pulse) spr.drawCircle(16, 44, 10, col);
+  spr.setTextDatum(lgfx::middle_left);
+  spr.setFont(&lgfx::fonts::Font4);
+  spr.setTextColor(col, BG);
+  spr.drawString(st, 34, 44);
+
+  // detail lines
+  spr.setTextDatum(lgfx::top_left);
+  spr.setFont(&lgfx::fonts::Font2);
+  spr.setTextColor(FG, BG);
+  if (logging) {
+    spr.drawString(fileName + 1, 8, 68);
+    spr.setTextDatum(lgfx::top_right);
+    snprintf(b, sizeof(b), "%.1f MB  |  %lu kB/s", fileBytes.load() / 1048576.0, (unsigned long)(rateBps / 1000));
+    spr.drawString(b, 312, 68);
+  } else if (wifiOn) {
+    spr.drawString("Join " WIFI_SSID "  >  192.168.4.1", 8, 68);
+  } else {
+    spr.setTextColor(DIM, BG);
+    spr.drawString("Logs start when the FC arms", 8, 68);
+  }
+
+  // buffer bar
+  uint32_t fillPct = (uint32_t)(((uint64_t)ringFill() * 100) / RING_BYTES);
+  uint32_t mx = maxFillPct.load();
+  spr.setTextDatum(lgfx::middle_left);
+  spr.setTextColor(DIM, BG);
+  spr.drawString("BUFFER", 8, 100);
+  spr.fillRoundRect(70, 94, 242, 12, 6, TRACK);
+  int fw = (242 * (int)fillPct) / 100;
+  if (fw > 0) spr.fillRoundRect(70, 94, fw < 12 ? 12 : fw, 12, 6, fillPct > 60 ? AMBER : GREEN);
+  int mxX = 70 + (240 * (int)(mx > 100 ? 100 : mx)) / 100;
+  spr.fillRect(mxX, 91, 2, 18, FG);
+
+  // stat chips
+  uint32_t dr = dropped.load();
+  snprintf(b, sizeof(b), "%lu%%", (unsigned long)mx);
+  chip(8, 96, "PEAK FILL", b, mx > 60 ? AMBER : FG);
+  snprintf(b, sizeof(b), "%lu B", (unsigned long)dr);
+  chip(112, 96, "DROPPED", b, dr ? RED : GREEN);
+  snprintf(b, sizeof(b), "%lu", (unsigned long)sdErrors.load());
+  chip(216, 96, "SD ERRORS", b, sdErrors.load() ? RED : FG);
+
+  // footer
+  spr.setFont(&lgfx::fonts::Font0);
+  spr.setTextDatum(lgfx::top_left);
+  spr.setTextColor(DIM, BG);
+  if (sdOk) snprintf(b, sizeof(b), "SD %llu MB   BOOT: 1s Wi-Fi, 5s menu", (unsigned long long)cardMB);
+  else snprintf(b, sizeof(b), "Insert / reseat the SD card");
+  spr.drawString(b, 8, 160);
+  spr.pushSprite(0, 0);
+}
+
+// ---- setup / loop -------------------------------------------------------------------------
+// ---- RGB LED status (like OpenLog) ---------------------------------------------------
+//  red blinking  = no SD card          amber        = settings menu
+//  blue          = Wi-Fi download      dim blue tick = waiting for the FC
+//  green         = logging, flickers with received data
+//  red/green alternating = logging but bytes were dropped
+static void ledSet(uint8_t r, uint8_t g, uint8_t b) {
+  static uint32_t last = 0xFFFFFFFF;
+  uint32_t v = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+  if (v == last) return;
+  last = v;
+  neopixelWrite(PIN_LED, r, g, b);
+}
+
+static void ledUpdate(uint32_t now) {
+  static uint32_t lastTot = 0;
+  uint32_t tot = rxTotal.load();
+  bool activity = tot != lastTot;
+  lastTot = tot;
+  const uint8_t L = LED_LEVEL;
+  bool blink = (now / 500) & 1;
+  static bool flick = false;
+  if (!sdOk) { if (blink) ledSet(L, 0, 0); else ledSet(0, 0, 0); return; }
+  if (menuActive) { ledSet(L, L / 2, 0); return; }
+  if (logging) {
+    if (dropped.load() > 0 && blink) { ledSet(L, 0, 0); return; }
+    if (activity) flick = !flick;
+    if (flick) ledSet(0, L, 0); else ledSet(0, L / 6, 0);
+    return;
+  }
+  if (wifiOn) { ledSet(0, 0, L); return; }
+  if ((now % 2000) < 100) ledSet(0, 0, L / 4); else ledSet(0, 0, 0);   // waiting: short tick every 2 s
+}
+
+void setup() {
+  pinMode(PIN_BOOT, INPUT_PULLUP);
+
+  settingsLoad();
+  lcd.init();
+  lcd.setRotation(1);                       // 320 x 172 landscape
+  lcd.setBrightness(160);
+  spr.setColorDepth(16);
+  spr.setPsram(true);
+  spr.createSprite(320, 172);
+  spr.fillSprite(0u);
+  spr.pushSprite(0, 0);
+
+  ring = (uint8_t*)heap_caps_malloc(RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!ring) ring = (uint8_t*)malloc(256 * 1024);   // PSRAM missing: tiny fallback
+  if (!ring) { for (;;) delay(1000); }
+
+  Serial1.setRxBufferSize(32768);
+  Serial1.begin(BAUDS[iBaud], SERIAL_8N1, PIN_FC_RX, PIN_FC_TX);
+  gpio_set_pull_mode((gpio_num_t)PIN_FC_RX, GPIO_PULLUP_ONLY);   // idle-high when FC is off
+
+  sdOk = sdMount();
+  xTaskCreatePinnedToCore(readerTask, "uartrx", 4096, nullptr, 5, nullptr, 1);
+#ifdef SELFTEST
+  Serial.begin(115200);
+  xTaskCreatePinnedToCore(selftestTask, "selftest", 6144, nullptr, 4, nullptr, 1);
+#endif
+  xTaskCreatePinnedToCore(writerTask, "sdwr", 6144, nullptr, 3, nullptr, 0);
+}
+
+void loop() {
+  static uint32_t lastDraw = 0, lastRx = 0, lastRateMs = 0, rate = 0, pressAt = 0;
+  static bool pressed = false, holdDone = false;
+  uint32_t now = millis();
+
+  // BOOT button:
+  //   normal screen: hold ~1 s and release = Wi-Fi on/off; hold 5 s = settings menu
+  //   in the menu:   click = change value; hold 1 s = next item; hold 3 s = save and exit
+  bool down = digitalRead(PIN_BOOT) == LOW;
+  if (down && !pressed) { pressed = true; holdDone = false; pressAt = now; }
+  uint32_t held = pressed ? now - pressAt : 0;
+
+  if (menuActive) {
+    if (down && !holdDone && held >= 3000) {            // save and leave
+      holdDone = true;
+      settingsSave();
+      Serial1.updateBaudRate(BAUDS[iBaud]);
+      idleCloseMs = IDLES[iIdle];
+      lcd.setBrightness(BRIGHTS[iBright]);
+      menuActive = false;
+    }
+  } else if (down && !holdDone && held >= 5000) {      // enter menu (never while logging)
+    holdDone = true;
+    if (!logging) { if (wifiOn) wifiStop(); menuActive = true; menuItem = 0; }
+  }
+  if (!down && pressed) {                               // button released
+    pressed = false;
+    if (!holdDone) {
+      if (menuActive) {
+        if (held >= 1000) menuItem = (menuItem + 1) % 3;            // next item
+        else if (held >= 30) {                                      // change value
+          if (menuItem == 0) iBaud = (iBaud + 1) % NB;
+          else if (menuItem == 1) iIdle = (iIdle + 1) % NI;
+          else { iBright = (iBright + 1) % NL; lcd.setBrightness(BRIGHTS[iBright]); }
+        }
+      } else if (held >= 800 && held < 5000) {
+        if (wifiOn) wifiStop();
+        else if (!logging && sdOk) wifiStart();
+      }
+    }
+  }
+  // menu is closed by data arriving (the FC armed) as well: settings stay unsaved then
+  if (menuActive && logging) menuActive = false;
+
+  if (logging && wifiOn) wifiStop();
+  if (wifiOn) server.handleClient();
+
+  if (now - lastRateMs >= 1000) {
+    uint32_t tot = rxTotal.load();
+    rate = (tot - lastRx) * 1000UL / (now - lastRateMs);
+    lastRx = tot;
+    lastRateMs = now;
+  }
+  static uint32_t lastLed = 0;
+  if (now - lastLed >= 40) { lastLed = now; ledUpdate(now); }
+  if (now - lastDraw >= 150) {
+    lastDraw = now;
+    if (menuActive) drawMenu(); else draw(rate);
+  }
+  delay(2);
+}
