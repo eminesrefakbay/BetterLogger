@@ -22,7 +22,7 @@
 #define PIN_LCD_BL     48
 
 #define PIN_LED        38          // WS2812 RGB LED
-#define LED_LEVEL      40          // LED brightness 0-255
+#define LED_LEVEL      255         // LED brightness 0-255
 #define PIN_BOOT       0           // BOOT button, active low
 
 // ---- Logging ------------------------------------------------------------
