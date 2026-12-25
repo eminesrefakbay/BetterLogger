@@ -27,6 +27,8 @@ static std::atomic<uint32_t> lastRxMs{0};
 static std::atomic<uint32_t> maxFillPct{0};
 static std::atomic<uint32_t> fileBytes{0};
 static std::atomic<uint32_t> sdErrors{0};
+static std::atomic<uint32_t> uartErrs{0};              // FIFO overflow / driver buffer full / framing / parity
+static std::atomic<uint32_t> uartOvf{0};               // part of uartErrs: bytes lost before we could read them
 static std::atomic<bool> sdOk{false};
 static std::atomic<bool> logging{false};
 static std::atomic<bool> formatting{false};            // SD format in progress: writer stays off the card
@@ -98,6 +100,8 @@ static void pushBytes(const uint8_t* tmp, size_t k) {
   if (millis() - lastRxMs.load() > idleCloseMs.load()) {   // first data after a pause: new session
     dropped.store(0);
     maxFillPct.store(0);
+    uartErrs.store(0);
+    uartOvf.store(0);
   }
   uint32_t h = head.load(std::memory_order_relaxed);
   uint32_t t = tail.load(std::memory_order_acquire);
@@ -229,20 +233,23 @@ static void writerTask(void*) {
 
 #ifdef SELFTEST
 // Feeds SELFTEST_BYTES of a known pattern at ~100 kB/s, then reads the file back and checks it.
+#ifndef SELFTEST_CHUNK
+#define SELFTEST_CHUNK 2000            // bytes per 10 ms: 2000 = 200 kB/s
+#endif
 #ifndef SELFTEST_BYTES
-#define SELFTEST_BYTES 120000000UL      // 20 min at 100 kB/s
+#define SELFTEST_BYTES 120000000UL      // 10 min at 200 kB/s
 #endif
 static inline uint8_t patt(uint32_t i) { return (uint8_t)(i * 31u + (i >> 8) * 7u + 5u); }
 static void selftestTask(void*) {
   vTaskDelay(4000);
   Serial.println("SELFTEST start");
-  static uint8_t buf[1000];
+  static uint8_t buf[SELFTEST_CHUNK];
   uint32_t sent = 0;
   uint32_t t0 = millis();
   while (sent < SELFTEST_BYTES) {
-    for (int i = 0; i < 1000; i++) buf[i] = patt(sent + i);
-    pushBytes(buf, 1000);
-    sent += 1000;
+    for (int i = 0; i < SELFTEST_CHUNK; i++) buf[i] = patt(sent + i);
+    pushBytes(buf, SELFTEST_CHUNK);
+    sent += SELFTEST_CHUNK;
     vTaskDelay(10);
     if (sent % 6000000 == 0) Serial.printf("  %lu s: sent %lu, peak %lu%%, dropped %lu, file %lu B, sdErr %lu\n",
                                            (unsigned long)((millis() - t0) / 1000), (unsigned long)sent,
@@ -251,6 +258,7 @@ static void selftestTask(void*) {
   }
   Serial.printf("sent %lu bytes in %lu ms, dropped %lu\n", (unsigned long)sent, (unsigned long)(millis() - t0),
                 (unsigned long)dropped.load());
+  Serial.printf("uart errors %lu\n", (unsigned long)uartErrs.load());
   while (logging || millis() - lastRxMs.load() < idleCloseMs.load() + 1500) vTaskDelay(100);
   Serial.printf("file %s written %lu B, sdErrors %lu\n", fileName, (unsigned long)fileBytes.load(), (unsigned long)sdErrors.load());
   File f = SD_MMC.open(fileName, FILE_READ);
@@ -319,6 +327,12 @@ static void hIndex() {
   s += pct;
   s += F("%'></i></div><p style='margin:8px 0 0;color:var(--dim)'>");
   s += fmtSize(used) + " used of " + fmtSize(tot) + " (" + pct + "%)</p></div>";
+
+  s += F("<div class=card><h2>Last session</h2>");
+  s += "<div class=row><b>Dropped bytes</b><span>" + String((unsigned long)dropped.load()) + "</span></div>";
+  s += "<div class=row><b>UART errors</b><span>" + String((unsigned long)uartErrs.load()) + " (" + String((unsigned long)uartOvf.load()) + " overflow)</span></div>";
+  s += "<div class=row><b>Peak buffer fill</b><span>" + String((unsigned long)maxFillPct.load()) + "%</span></div>";
+  s += "<div class=row><b>SD errors</b><span>" + String((unsigned long)sdErrors.load()) + "</span></div></div>";
 
   // logs, newest first
   std::vector<String> rows;
@@ -537,11 +551,13 @@ static void draw(uint32_t rateBps) {
   // stat chips
   uint32_t dr = dropped.load();
   snprintf(b, sizeof(b), "%lu%%", (unsigned long)mx);
-  chip(8, 96, "PEAK FILL", b, mx > 60 ? AMBER : FG);
+  chip(8, 71, "PEAK FILL", b, mx > 60 ? AMBER : FG);
   snprintf(b, sizeof(b), "%lu B", (unsigned long)dr);
-  chip(112, 96, "DROPPED", b, dr ? RED : GREEN);
+  chip(85, 71, "DROPPED", b, dr ? RED : GREEN);
+  snprintf(b, sizeof(b), "%lu", (unsigned long)uartErrs.load());
+  chip(162, 71, "UART ERR", b, uartErrs.load() ? RED : GREEN);
   snprintf(b, sizeof(b), "%lu", (unsigned long)sdErrors.load());
-  chip(216, 96, "SD ERRORS", b, sdErrors.load() ? RED : FG);
+  chip(239, 71, "SD ERR", b, sdErrors.load() ? RED : FG);
 
   // footer
   spr.setFont(&lgfx::fonts::Font0);
@@ -607,6 +623,10 @@ void setup() {
   Serial1.setRxBufferSize(32768);
   Serial1.begin(BAUDS[iBaud], SERIAL_8N1, PIN_FC_RX, PIN_FC_TX);
   gpio_set_pull_mode((gpio_num_t)PIN_FC_RX, GPIO_PULLUP_ONLY);   // idle-high when FC is off
+  Serial1.onReceiveError([](hardwareSerial_error_t e) {
+    uartErrs++;
+    if (e == UART_FIFO_OVF_ERROR || e == UART_BUFFER_FULL_ERROR) uartOvf++;
+  });
 
   sdOk = sdMount();
   xTaskCreatePinnedToCore(readerTask, "uartrx", 4096, nullptr, 5, nullptr, 1);
