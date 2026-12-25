@@ -66,6 +66,8 @@ static const uint32_t FLUSHES[] = {2000, 1000, 500};                 // ms betwe
 #define NF (sizeof(FLUSHES) / sizeof(FLUSHES[0]))
 static uint8_t iFlush = 0;
 static std::atomic<uint32_t> flushMs{2000};
+static String wifiSsid = WIFI_SSID, wifiPass = WIFI_PASS;           // Wi-Fi access point name and password (changed on the page)
+static uint32_t ledOverrideUntil = 0;                                 // white flash feedback
 static std::atomic<bool> autoDelete{false};                          // delete the oldest logs when the card is nearly full
 static std::atomic<uint32_t> autoDeleted{0};                         // logs removed that way since boot
 static uint64_t autoDelFreeBytes = (uint64_t)AUTODEL_FREE_MB * 1048576ULL;
@@ -84,6 +86,9 @@ static void settingsLoad() {
   iFlush = prefs.getUChar("flush", 0);   if (iFlush >= NF) iFlush = 0;
   flushMs = FLUSHES[iFlush];
   autoDelete = prefs.getUChar("autodel", 0) != 0;
+  wifiSsid = prefs.getString("ssid", WIFI_SSID);
+  wifiPass = prefs.getString("wpass", WIFI_PASS);
+  if (wifiSsid.length() < 1 || wifiSsid.length() > 31 || wifiPass.length() < 8 || wifiPass.length() > 63) { wifiSsid = WIFI_SSID; wifiPass = WIFI_PASS; }
   idleCloseMs = IDLES[iIdle];
 }
 static void settingsSave() {
@@ -94,6 +99,8 @@ static void settingsSave() {
   prefs.putUChar("hdr", headerCheck.load() ? 1 : 0);
   prefs.putUChar("flush", iFlush);
   prefs.putUChar("autodel", autoDelete.load() ? 1 : 0);
+  prefs.putString("ssid", wifiSsid);
+  prefs.putString("wpass", wifiPass);
 }
 
 static inline uint32_t ringFill() {
@@ -488,6 +495,7 @@ h1{font-size:20px;margin:6px 0 2px}h1 small{color:var(--dim);font-weight:400;fon
 a.b,button{display:inline-block;background:#1d2a40;color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:7px 12px;font:inherit;font-size:13px;text-decoration:none;cursor:pointer}
 a.b:hover,button:hover{border-color:var(--acc)}a.d{color:var(--bad)}button.p{background:var(--acc);border-color:var(--acc);color:#04101f;font-weight:600;padding:9px 18px}
 label{display:flex;justify-content:space-between;align-items:center;padding:8px 0;gap:12px}
+input{background:#1d2a40;color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:inherit;min-width:140px;max-width:60%}
 select{background:#1d2a40;color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:inherit;min-width:140px}
 .dz{border-color:#4a2330}.dz h2{color:var(--bad)}.t{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ok);color:#04140a;padding:9px 18px;border-radius:20px;font-weight:600}
 .e{color:var(--dim);text-align:center;padding:14px 0}
@@ -585,7 +593,11 @@ static void hIndex() {
   s += headerCheck ? " selected" : "";
   s += F(">On</option><option value=0");
   s += headerCheck ? "" : " selected";
-  s += F(">Off</option></select></label><p style='margin:10px 0 0'><button class=p>Save settings</button></p></form></div>");
+  s += F(">Off</option></select></label><label>Wi-Fi name<input name=ssid maxlength=31 value='");
+  s += wifiSsid;
+  s += F("'></label><label>Wi-Fi password (8 to 63 characters)<input name=wpass maxlength=63 value='");
+  s += wifiPass;
+  s += F("'></label><p style='margin:6px 0 0;color:var(--dim);font-size:13px'>A new name or password applies the next time you turn Wi-Fi on. Forgot it? Hold BOOT for 10 s: name and password go back to the defaults (white flash).</p><p style='margin:10px 0 0'><button class=p>Save settings</button></p></form></div>");
 
   // firmware update
   s += F("<div class=card><h2>Firmware</h2><p style='margin:0 0 10px;color:var(--dim)'>Built " __DATE__ " " __TIME__ "</p><form onsubmit='return upd(event)'><input type=file id=fw accept='.bin'> <button class=p>Update</button></form><div class=pb><i id=pg></i></div><p id=um style='margin:8px 0 0;color:var(--dim)'></p></div>");
@@ -594,7 +606,7 @@ static void hIndex() {
   s += F("<div class='card dz'><h2>Danger zone</h2><a class='b d' href='/format?ok=yes' onclick=\"return confirm('Erase ALL data on the SD card?') && confirm('Really format? This cannot be undone.')\">Format SD card</a></div>");
   if (server.hasArg("deleted")) s += "<div class=t id=t>Deleted " + String(server.arg("deleted").toInt()) + " log(s)</div><script>setTimeout(function(){document.getElementById('t').remove()},2500)</script>";
   if (server.hasArg("renamed")) s += F("<div class=t id=t>Renamed</div><script>setTimeout(function(){document.getElementById('t').remove()},2500)</script>");
-  if (server.hasArg("err")) s += F("<div class=t id=t style='background:var(--bad)'>That name is not possible</div><script>setTimeout(function(){document.getElementById('t').remove()},3500)</script>");
+  if (server.hasArg("err")) s += F("<div class=t id=t style='background:var(--bad)'>That value is not possible (Wi-Fi password needs 8+ characters)</div><script>setTimeout(function(){document.getElementById('t').remove()},3500)</script>");
   s += F("<script>"); s += FPSTR(PAGE_JS); s += F("</script>");
   if (server.hasArg("saved")) s += F("<div class=t id=t>Saved</div><script>setTimeout(function(){document.getElementById('t').remove()},2500)</script>");
   s += F("</div>");
@@ -611,6 +623,19 @@ static void hSet() {
     long fl = server.arg("flush").toInt();
     if (server.hasArg("flush") && fl >= 0 && fl < (long)NF) { iFlush = fl; flushMs = FLUSHES[iFlush]; }
     if (server.hasArg("autodel")) autoDelete = server.arg("autodel") == "1";
+    bool bad = false;
+    if (server.hasArg("ssid")) {
+      String v = server.arg("ssid"); v.trim();
+      bool printable = true;
+      for (size_t i = 0; i < v.length(); i++) if ((uint8_t)v[i] < 32 || (uint8_t)v[i] > 126) printable = false;
+      if (v.length() >= 1 && v.length() <= 31 && printable) wifiSsid = v; else bad = true;
+    }
+    if (server.hasArg("wpass")) {
+      String v = server.arg("wpass");
+      bool printable = true;
+      for (size_t i = 0; i < v.length(); i++) if ((uint8_t)v[i] < 32 || (uint8_t)v[i] > 126) printable = false;
+      if (v.length() >= 8 && v.length() <= 63 && printable) wifiPass = v; else bad = true;
+    }
     long z = server.arg("sleep").toInt();
     if (server.hasArg("sleep") && z >= 0 && z < (long)NS) iSleep = z;
     settingsSave();
@@ -618,6 +643,9 @@ static void hSet() {
     idleCloseMs = IDLES[iIdle];
     if (!screenOff) lcd.setBrightness(BRIGHTS[iBright]);
     lastActivity = millis();
+    server.sendHeader("Location", bad ? "/?err=1" : "/?saved=1");
+    server.send(303);
+    return;
   }
   server.sendHeader("Location", "/?saved=1");
   server.send(303);
@@ -719,7 +747,7 @@ static void hRemove() {
 
 static void wifiStart() {
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(WIFI_SSID, WIFI_PASS);
+  WiFi.softAP(wifiSsid.c_str(), wifiPass.c_str());
   server.on("/", hIndex);
   server.on("/dl", hDownload);
   server.on("/rm", hRemove);
@@ -807,7 +835,8 @@ static void draw(uint32_t rateBps) {
       spr.setTextColor(FG, BG);
     }
   } else if (wifiOn) {
-    spr.drawString("Join " WIFI_SSID "  >  192.168.4.1", 8, 68);
+    snprintf(b, sizeof(b), "Join %s  >  192.168.4.1", wifiSsid.c_str());
+    spr.drawString(b, 8, 68);
   } else {
     spr.setTextColor(DIM, BG);
     spr.drawString("Logs start when the FC arms", 8, 68);
@@ -870,6 +899,7 @@ static void ledUpdate(uint32_t now) {
   bool activity = tot != lastTot;
   lastTot = tot;
   const uint8_t L = LED_LEVEL;
+  if (now < ledOverrideUntil) { ledSet(L, L, L); return; }
   bool blink = (now / 500) & 1;
   static bool flick = false;
   if (!sdOk) { if (blink) ledSet(L, 0, 0); else ledSet(0, 0, 0); return; }
@@ -947,9 +977,16 @@ void loop() {
   }
   if (down) lastActivity = now;
   uint32_t held = pressed ? now - pressAt : 0;
+  if (down && !holdDone && held >= 10000 && !logging) {  // forgot the Wi-Fi password: back to the defaults
+    holdDone = true;
+    wifiSsid = WIFI_SSID; wifiPass = WIFI_PASS;
+    settingsSave();
+    if (wifiOn) wifiStop();
+    ledOverrideUntil = now + 1500;
+  }
   if (!down && pressed) {                               // button released
     pressed = false;
-    if (!holdDone && held >= 800) {
+    if (!holdDone && held >= 800 && held < 8000) {
       if (wifiOn) wifiStop();
       else if (!logging && sdOk) wifiStart();
     }
