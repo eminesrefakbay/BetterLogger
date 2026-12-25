@@ -7,6 +7,7 @@
 // FC UART6 TX  ->  PIN_FC_RX   (and common GND). Change if you wire elsewhere.
 #define PIN_FC_RX      1
 #define PIN_FC_TX      -1          // not used (logger only listens)
+#define UART_FIFO_FULL 32          // raise the UART interrupt at this many of 128 FIFO bytes (Arduino default 120 leaves only ~40 us at 2 Mbaud)
 // FC baud rate, idle-close time and brightness are set on the device (hold BOOT 5 s).
 
 // ---- SD card (4-bit SDMMC), from the Waveshare schematic ----------------

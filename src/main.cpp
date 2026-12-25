@@ -313,7 +313,7 @@ static void writerTask(void*) {
             hdrSeen = 0;
             continue;
           }
-          if (!hdrSeen) hdrSeen = millis() | 1;
+          if (!hdrSeen) { hdrSeen = millis(); if (!hdrSeen) hdrSeen = 1; }   // never ahead of millis(), or the timeout test wraps
           bool craftDone = headerField(stage, n, "H Craft name:", craftName, sizeof(craftName));
           if (!headerField(stage, n, "H Firmware revision:", fwInfo, sizeof(fwInfo))) fwInfo[0] = 0;
           char* c = strstr(fwInfo, " (");                // "INAV 7.1.2 (abc1234) BOARD" -> "INAV 7.1.2"
@@ -746,6 +746,7 @@ static void hRemove() {
 }
 
 static void wifiStart() {
+  WiFi.persistent(false);              // keep Wi-Fi config in RAM: flash writes would stall the UART interrupt
   WiFi.mode(WIFI_AP);
   WiFi.softAP(wifiSsid.c_str(), wifiPass.c_str());
   server.on("/", hIndex);
@@ -945,8 +946,10 @@ void setup() {
   Serial1.setRxBufferSize(32768);
   Serial1.begin(BAUDS[iBaud], SERIAL_8N1, PIN_FC_RX, PIN_FC_TX);
   gpio_set_pull_mode((gpio_num_t)PIN_FC_RX, GPIO_PULLUP_ONLY);   // idle-high when FC is off
+  Serial1.setRxFIFOFull(UART_FIFO_FULL);   // more headroom for interrupt latency (Wi-Fi, flash access)
   Serial1.onReceiveError([](hardwareSerial_error_t e) {
     uartErrs++;
+    DBG("uart error %d at %lu ms (1=break 2=buffer full 3=FIFO overflow 4=frame 5=parity)\n", (int)e, (unsigned long)millis());
     if (e == UART_FIFO_OVF_ERROR || e == UART_BUFFER_FULL_ERROR) uartOvf++;
   });
 
