@@ -14,6 +14,12 @@
 #include "config.h"
 #include "lgfx_cfg.h"
 
+#ifdef BBDEBUG
+#define DBG(...) Serial.printf(__VA_ARGS__)
+#else
+#define DBG(...) ((void)0)
+#endif
+
 static LGFX lcd;
 static LGFX_Sprite spr(&lcd);
 static WebServer server(80);
@@ -33,7 +39,10 @@ static std::atomic<bool> sdOk{false};
 static std::atomic<bool> logging{false};
 static std::atomic<bool> formatting{false};            // SD format in progress: writer stays off the card
 static std::atomic<bool> rescanIdx{false};             // writer must recompute the next file number
-static char fileName[32] = "";
+static char fileName[56] = "";
+static char craftName[20] = "";                        // from the log header ("H Craft name:")
+static char fwInfo[28] = "";                           // from the log header ("H Firmware revision:"), e.g. "INAV 7.1.2"
+static std::atomic<bool> headerCheck{true};            // only start a log when the stream begins with a blackbox header
 static uint64_t cardMB = 0;
 
 // ---- settings (kept in flash, changed from the BOOT-button menu) ----------------
@@ -60,6 +69,7 @@ static void settingsLoad() {
   iIdle = prefs.getUChar("idle", 1);   if (iIdle >= NI) iIdle = 1;
   iBright = prefs.getUChar("bright", 2); if (iBright >= NL) iBright = 2;
   iSleep = prefs.getUChar("sleep", 2);   if (iSleep >= NS) iSleep = 2;
+  headerCheck = prefs.getUChar("hdr", 1) != 0;
   idleCloseMs = IDLES[iIdle];
 }
 static void settingsSave() {
@@ -67,6 +77,7 @@ static void settingsSave() {
   prefs.putUChar("idle", iIdle);
   prefs.putUChar("bright", iBright);
   prefs.putUChar("sleep", iSleep);
+  prefs.putUChar("hdr", headerCheck.load() ? 1 : 0);
 }
 
 static inline uint32_t ringFill() {
@@ -143,6 +154,42 @@ static void readerTask(void*) {
   }
 }
 
+// ---- blackbox header (INAV and Betaflight logs both start with "H ..." text lines) ----------
+static const char HDR_MARK[] = "H Product:Blackbox flight data recorder";
+#define HDR_LEN ((uint32_t)(sizeof(HDR_MARK) - 1))
+#define HDR_WIN 6144UL                                  // how much of the stream is searched for the header
+
+static void ringPeek(uint8_t* dst, uint32_t n) {         // copy from the read position without consuming
+  uint32_t t = tail.load(std::memory_order_relaxed);
+  uint32_t first = RING_BYTES - t; if (first > n) first = n;
+  memcpy(dst, ring + t, first);
+  if (n > first) memcpy(dst + first, ring, n - first);
+}
+
+// Value of header line `key` (e.g. "H Craft name:"). True once the whole line has arrived.
+static bool headerField(const uint8_t* b, uint32_t n, const char* key, char* out, size_t outLen) {
+  size_t kl = strlen(key);
+  const uint8_t* p = b;
+  uint32_t left = n;
+  while (left >= kl) {
+    const uint8_t* m = (const uint8_t*)memmem(p, left, key, kl);
+    if (!m) return false;
+    if (m == b || m[-1] == '\n') {
+      const uint8_t* v = m + kl;
+      const uint8_t* e = (const uint8_t*)memchr(v, '\n', (b + n) - v);
+      if (!e) return false;                              // line not complete yet
+      size_t o = 0;
+      for (const uint8_t* c = v; c < e && o + 1 < outLen; c++)
+        if (*c >= 32 && *c < 127) out[o++] = (char)*c;   // printable ASCII only
+      out[o] = 0;
+      return true;
+    }
+    left -= (uint32_t)(m + 1 - p);
+    p = m + 1;
+  }
+  return false;
+}
+
 // ---- SD writer (core 0) ------------------------------------------------------------
 static bool writeChunk(File& f, uint8_t* stage, uint32_t len) {
   uint32_t t = tail.load(std::memory_order_relaxed);
@@ -164,6 +211,7 @@ static void writerTask(void*) {
   // After an SD error the rest of that stream has no blackbox header, so a file started
   // from it would be unreadable. Discard data until the FC stream pauses (next arm).
   bool needGap = false;
+  uint32_t hdrSeen = 0;                    // when the header start was first seen
 
   for (;;) {
     if (!sdOk) {
@@ -191,9 +239,55 @@ static void writerTask(void*) {
         else vTaskDelay(10);
         continue;
       }
-      if (avail >= MIN_START_BYTES) {
+      char tag[20] = "";                                 // craft name for the file name
+      bool go = false;
+      if (headerCheck.load()) {
+        if (avail >= HDR_LEN) {
+          uint32_t n = avail < HDR_WIN ? avail : HDR_WIN;
+          ringPeek(stage, n);
+          const uint8_t* m = (const uint8_t*)memmem(stage, n, HDR_MARK, HDR_LEN);
+          uint32_t t = tail.load(std::memory_order_relaxed);
+          if (!m) {                                      // no header here: drop it, keep a possible partial marker
+            DBG("hdr: no marker, dropping %lu B\n", (unsigned long)(n - (HDR_LEN - 1)));
+            tail.store((t + n - (HDR_LEN - 1)) % RING_BYTES, std::memory_order_release);
+            hdrSeen = 0;
+            vTaskDelay(1);
+            continue;
+          }
+          if (m != stage) {                              // noise before the header: drop it
+            DBG("hdr: dropping %lu B before marker\n", (unsigned long)(m - stage));
+            tail.store((t + (uint32_t)(m - stage)) % RING_BYTES, std::memory_order_release);
+            hdrSeen = 0;
+            continue;
+          }
+          if (!hdrSeen) hdrSeen = millis() | 1;
+          bool craftDone = headerField(stage, n, "H Craft name:", craftName, sizeof(craftName));
+          if (!headerField(stage, n, "H Firmware revision:", fwInfo, sizeof(fwInfo))) fwInfo[0] = 0;
+          char* c = strstr(fwInfo, " (");                // "INAV 7.1.2 (abc1234) BOARD" -> "INAV 7.1.2"
+          if (c) *c = 0;
+          if (!craftDone) craftName[0] = 0;
+          go = craftDone || millis() - hdrSeen > 1500 || n >= HDR_WIN;
+          if (go) DBG("hdr: ready craft='%s' fw='%s' done=%d n=%lu\n", craftName, fwInfo, (int)craftDone, (unsigned long)n);
+        }
+      } else {
+        craftName[0] = 0; fwInfo[0] = 0;
+        go = avail >= MIN_START_BYTES;
+      }
+      if (!go) { vTaskDelay(10); continue; }
+      hdrSeen = 0;
+      {
+        size_t o = 0;                                    // file-name-safe craft name
+        for (const char* c = craftName; *c && o < 16; c++) {
+          if (isalnum((unsigned char)*c) || *c == '-' || *c == '_') tag[o++] = *c;
+          else if (*c == ' ' && o && tag[o - 1] != '_') tag[o++] = '_';
+        }
+        while (o && tag[o - 1] == '_') o--;
+        tag[o] = 0;
+      }
+      {
         do {                                              // never overwrite an existing log
-          snprintf(fileName, sizeof(fileName), "/bb_%04lu.bbl", (unsigned long)nextIdx);
+          if (tag[0]) snprintf(fileName, sizeof(fileName), "/bb_%04lu_%s.bbl", (unsigned long)nextIdx, tag);
+          else snprintf(fileName, sizeof(fileName), "/bb_%04lu.bbl", (unsigned long)nextIdx);
         } while (SD_MMC.exists(fileName) && ++nextIdx);
         f = SD_MMC.open(fileName, FILE_WRITE);
         if (!f) {
@@ -202,12 +296,11 @@ static void writerTask(void*) {
           continue;
         }
         nextIdx++;
+        DBG("open %s\n", fileName);
         fileBytes = 0;
         open = true;
         logging = true;
         lastFlush = millis();
-      } else {
-        vTaskDelay(10);
       }
       continue;
     }
@@ -229,6 +322,7 @@ static void writerTask(void*) {
       }
       f.flush();
       uint32_t sz = fileBytes.load();
+      DBG("close %s size %lu good=%d\n", fileName, (unsigned long)sz, (int)good);
       f.close();
       open = false;
       logging = false;
@@ -293,7 +387,7 @@ static void selftestTask(void*) {
 static bool wifiOn = false;
 
 static bool nameOk(const String& n) {
-  return n.startsWith("/bb_") && n.endsWith(".bbl") && n.indexOf("..") < 0 && n.length() < 28;
+  return n.startsWith("/bb_") && n.endsWith(".bbl") && n.indexOf("..") < 0 && n.length() < 40;
 }
 
 static const char PAGE_CSS[] PROGMEM = R"CSS(
@@ -338,6 +432,8 @@ static void hIndex() {
   s += fmtSize(used) + " used of " + fmtSize(tot) + " (" + pct + "%)</p></div>";
 
   s += F("<div class=card><h2>Last session</h2>");
+  s += "<div class=row><b>Firmware</b><span>" + String(fwInfo[0] ? fwInfo : "-") + "</span></div>";
+  s += "<div class=row><b>Craft name</b><span>" + String(craftName[0] ? craftName : "-") + "</span></div>";
   s += "<div class=row><b>Dropped bytes</b><span>" + String((unsigned long)dropped.load()) + "</span></div>";
   s += "<div class=row><b>UART errors</b><span>" + String((unsigned long)uartErrs.load()) + " (" + String((unsigned long)uartOvf.load()) + " overflow)</span></div>";
   s += "<div class=row><b>Peak buffer fill</b><span>" + String((unsigned long)maxFillPct.load()) + "%</span></div>";
@@ -375,7 +471,11 @@ static void hIndex() {
     String t = SLEEPS[i] == 0 ? String("Never") : (SLEEPS[i] < 60000 ? String((unsigned long)(SLEEPS[i] / 1000)) + " s" : String((unsigned long)(SLEEPS[i] / 60000)) + " min");
     s += "<option value=" + String(i) + (i == iSleep ? " selected>" : ">") + t + "</option>";
   }
-  s += F("</select></label><p style='margin:10px 0 0'><button class=p>Save settings</button></p></form></div>");
+  s += F("</select></label><label>Header check (only log real blackbox streams)<select name=hdr><option value=1");
+  s += headerCheck ? " selected" : "";
+  s += F(">On</option><option value=0");
+  s += headerCheck ? "" : " selected";
+  s += F(">Off</option></select></label><p style='margin:10px 0 0'><button class=p>Save settings</button></p></form></div>");
 
   // danger zone
   s += F("<div class='card dz'><h2>Danger zone</h2><a class='b d' href='/format?ok=yes' onclick=\"return confirm('Erase ALL data on the SD card?') && confirm('Really format? This cannot be undone.')\">Format SD card</a></div>");
@@ -390,6 +490,7 @@ static void hSet() {
     if (b >= 0 && b < (long)NB) iBaud = b;
     if (i >= 0 && i < (long)NI) iIdle = i;
     if (l >= 0 && l < (long)NL) iBright = l;
+    if (server.hasArg("hdr")) headerCheck = server.arg("hdr") == "1";
     long z = server.arg("sleep").toInt();
     if (server.hasArg("sleep") && z >= 0 && z < (long)NS) iSleep = z;
     settingsSave();
@@ -530,6 +631,7 @@ static void draw(uint32_t rateBps) {
   if (!sdOk) { st = "NO SD CARD"; col = RED; }
   else if (logging) { st = "LOGGING"; col = GREEN; }
   else if (wifiOn) { st = "WI-FI DOWNLOAD"; col = BLUE; }
+  else if (headerCheck && millis() - lastRxMs.load() < 1000 && rateBps > 0) { st = "NO BB HEADER"; col = AMBER; }
   else { st = "WAITING FOR FC"; col = AMBER; }
   bool pulse = logging && ((millis() / 400) & 1);
   spr.fillCircle(16, 44, 7, col);
@@ -544,10 +646,19 @@ static void draw(uint32_t rateBps) {
   spr.setFont(&lgfx::fonts::Font2);
   spr.setTextColor(FG, BG);
   if (logging) {
-    spr.drawString(fileName + 1, 8, 68);
+    spr.drawString(fileName + 1, 8, 62);
     spr.setTextDatum(lgfx::top_right);
     snprintf(b, sizeof(b), "%.1f MB  |  %lu kB/s", fileBytes.load() / 1048576.0, (unsigned long)(rateBps / 1000));
-    spr.drawString(b, 312, 68);
+    spr.drawString(b, 312, 62);
+    if (fwInfo[0] || craftName[0]) {
+      spr.setFont(&lgfx::fonts::Font0);
+      spr.setTextDatum(lgfx::top_left);
+      spr.setTextColor(DIM, BG);
+      snprintf(b, sizeof(b), "%s%s%s", fwInfo, (fwInfo[0] && craftName[0]) ? "   craft: " : (craftName[0] ? "craft: " : ""), craftName);
+      spr.drawString(b, 8, 82);
+      spr.setFont(&lgfx::fonts::Font2);
+      spr.setTextColor(FG, BG);
+    }
   } else if (wifiOn) {
     spr.drawString("Join " WIFI_SSID "  >  192.168.4.1", 8, 68);
   } else {
@@ -626,6 +737,12 @@ void setup() {
   pinMode(PIN_BOOT, INPUT_PULLUP);
 
   settingsLoad();
+#ifdef BBDEBUG
+  Serial.begin(115200);
+#endif
+#ifdef SELFTEST
+  headerCheck = false;                      // the generator sends a bare pattern
+#endif
   lastActivity = millis();
   lcd.init();
   lcd.setRotation(1);                       // 320 x 172 landscape
