@@ -11,6 +11,7 @@
 #include <vector>
 #include <driver/gpio.h>
 #include <Preferences.h>
+#include <Update.h>
 #include "config.h"
 #if HAS_DISPLAY
 #include "lgfx_cfg.h"
@@ -490,7 +491,22 @@ label{display:flex;justify-content:space-between;align-items:center;padding:8px 
 select{background:#1d2a40;color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:inherit;min-width:140px}
 .dz{border-color:#4a2330}.dz h2{color:var(--bad)}.t{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ok);color:#04140a;padding:9px 18px;border-radius:20px;font-weight:600}
 .e{color:var(--dim);text-align:center;padding:14px 0}
+input[type=checkbox]{width:18px;height:18px;accent-color:var(--acc)}.tb{display:flex;gap:10px;margin-top:12px}button.d{color:var(--bad)}
+.pb{height:8px;background:#1c2638;border-radius:6px;overflow:hidden;margin-top:12px}.pb i{display:block;height:100%;width:0;background:var(--ok)}
 )CSS";
+
+static const char PAGE_JS[] PROGMEM = R"JS(
+function selAll(){var c=document.querySelectorAll('#lf input[type=checkbox]');var on=!c[0]||!c[0].checked;c.forEach(function(x){x.checked=on})}
+function ren(f){var n=prompt('New label for '+f.substring(1)+'\n(letters, digits, - and _ ; empty = no label)','');if(n===null)return;location='/mv?f='+encodeURIComponent(f)+'&to='+encodeURIComponent(n)}
+function upd(e){e.preventDefault();var f=document.getElementById('fw').files[0];if(!f)return false;
+if(f.name.slice(-4)!=='.bin'){alert('Choose the firmware .bin file');return false}
+if(!confirm('Update firmware with '+f.name+'? The logger restarts afterwards.'))return false;
+var x=new XMLHttpRequest(),p=document.getElementById('pg'),m=document.getElementById('um');
+x.upload.onprogress=function(v){if(v.lengthComputable)p.style.width=(100*v.loaded/v.total)+'%'};
+x.onload=function(){m.textContent=x.status==200?'Updated. The logger is restarting; reload this page in a few seconds.':'Failed: '+x.responseText};
+x.onerror=function(){m.textContent='Connection lost (the logger may already be restarting).'};
+var d=new FormData();d.append('fw',f);x.open('POST','/update');x.send(d);m.textContent='Uploading...';return false}
+)JS";
 
 static String fmtSize(uint64_t b) {
   char t[24];
@@ -532,17 +548,17 @@ static void hIndex() {
       String n = f.name();
       if (!n.startsWith("/")) n = "/" + n;
       if (!nameOk(n)) continue;
-      String r = "<div class=row><b>" + n.substring(1) + "</b><span>" + fmtSize(f.size()) +
-                 "</span><a class=b href='/dl?f=" + n + "'>Download</a><a class='b d' href='/rm?f=" + n +
-                 "' onclick=\"return confirm('Delete " + n.substring(1) + "?')\">Delete</a></div>";
+      String r = "<div class=row><input type=checkbox name=f value='" + n + "'><b>" + n.substring(1) + "</b><span>" + fmtSize(f.size()) +
+                 "</span><a class=b href='/dl?f=" + n + "'>Download</a><a class=b href='#' onclick=\"ren('" + n + "');return false\">Rename</a></div>";
       rows.push_back(r);
     }
     root.close();
   }
-  s += F("<div class=card><h2>Logs</h2>");
+  s += F("<div class=card><h2>Logs</h2><form action=/rmsel id=lf>");
   if (rows.empty()) s += F("<div class=e>No logs yet</div>");
   for (int i = (int)rows.size() - 1; i >= 0; i--) s += rows[i];
-  s += F("</div>");
+  if (!rows.empty()) s += F("<div class=tb><button type=button onclick='selAll()'>Select all</button><button class=d onclick=\"return confirm('Delete the selected logs?')\">Delete selected</button></div>");
+  s += F("</form></div>");
 
   // settings
   s += F("<div class=card><h2>Settings</h2><form action=/set><label>FC baud rate<select name=baud>");
@@ -571,8 +587,15 @@ static void hIndex() {
   s += headerCheck ? "" : " selected";
   s += F(">Off</option></select></label><p style='margin:10px 0 0'><button class=p>Save settings</button></p></form></div>");
 
+  // firmware update
+  s += F("<div class=card><h2>Firmware</h2><p style='margin:0 0 10px;color:var(--dim)'>Built " __DATE__ " " __TIME__ "</p><form onsubmit='return upd(event)'><input type=file id=fw accept='.bin'> <button class=p>Update</button></form><div class=pb><i id=pg></i></div><p id=um style='margin:8px 0 0;color:var(--dim)'></p></div>");
+
   // danger zone
   s += F("<div class='card dz'><h2>Danger zone</h2><a class='b d' href='/format?ok=yes' onclick=\"return confirm('Erase ALL data on the SD card?') && confirm('Really format? This cannot be undone.')\">Format SD card</a></div>");
+  if (server.hasArg("deleted")) s += "<div class=t id=t>Deleted " + String(server.arg("deleted").toInt()) + " log(s)</div><script>setTimeout(function(){document.getElementById('t').remove()},2500)</script>";
+  if (server.hasArg("renamed")) s += F("<div class=t id=t>Renamed</div><script>setTimeout(function(){document.getElementById('t').remove()},2500)</script>");
+  if (server.hasArg("err")) s += F("<div class=t id=t style='background:var(--bad)'>That name is not possible</div><script>setTimeout(function(){document.getElementById('t').remove()},3500)</script>");
+  s += F("<script>"); s += FPSTR(PAGE_JS); s += F("</script>");
   if (server.hasArg("saved")) s += F("<div class=t id=t>Saved</div><script>setTimeout(function(){document.getElementById('t').remove()},2500)</script>");
   s += F("</div>");
   server.send(200, "text/html", s);
@@ -630,6 +653,63 @@ static void hFormat() {
     : F("<meta name=viewport content='width=device-width'><body style='font-family:sans-serif'>Format FAILED. <a href='/'>Back</a>"));
 }
 
+static void hRemoveSel() {
+  int n = 0;
+  for (int i = 0; i < server.args(); i++)
+    if (server.argName(i) == "f" && nameOk(server.arg(i)) && SD_MMC.remove(server.arg(i))) n++;
+  server.sendHeader("Location", "/?deleted=" + String(n));
+  server.send(303);
+}
+
+static void hRename() {                       // /mv?f=/bb_0007_Old.bbl&to=NewLabel  ->  /bb_0007_NewLabel.bbl
+  String f = server.arg("f"), to = server.arg("to");
+  char label[20];
+  size_t o = 0;
+  for (size_t i = 0; i < to.length() && o < 16; i++) {
+    char c = to[i];
+    if (isalnum((unsigned char)c) || c == '-' || c == '_') label[o++] = c;
+    else if (c == ' ' && o) label[o++] = '_';
+  }
+  label[o] = 0;
+  char nn[56];
+  bool ok = nameOk(f);
+  if (ok) {
+    unsigned long num = strtoul(f.c_str() + 4, nullptr, 10);        // after "/bb_"
+    if (label[0]) snprintf(nn, sizeof(nn), "/bb_%04lu_%s.bbl", num, label);
+    else snprintf(nn, sizeof(nn), "/bb_%04lu.bbl", num);
+    ok = (String(nn) == f) || (!SD_MMC.exists(nn) && SD_MMC.rename(f, nn));
+  }
+  server.sendHeader("Location", ok ? "/?renamed=1" : "/?err=1");
+  server.send(303);
+}
+
+// ---- firmware update over Wi-Fi (the .bin from .pio/build/bblog/firmware.bin) ----
+static bool otaBlocked = false, otaOk = false;
+static String otaMsg;
+
+static void hUpdateDone() {
+  bool ok = otaOk && !otaBlocked && !Update.hasError();
+  server.sendHeader("Connection", "close");
+  server.send(ok ? 200 : 500, "text/plain", ok ? "OK" : (otaMsg.length() ? otaMsg : String("update failed")));
+  if (ok) { delay(500); ESP.restart(); }
+}
+
+static void hUpdateUpload() {
+  HTTPUpload& up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    otaBlocked = false; otaOk = false; otaMsg = "";
+    if (logging || millis() - lastRxMs.load() < 2000) { otaBlocked = true; otaMsg = "the logger is receiving data"; }
+    else if (!up.filename.endsWith(".bin")) { otaBlocked = true; otaMsg = "not a .bin file"; }
+    else if (!Update.begin(UPDATE_SIZE_UNKNOWN)) { otaBlocked = true; otaMsg = Update.errorString(); }
+  } else if (up.status == UPLOAD_FILE_WRITE && !otaBlocked) {
+    if (Update.write(up.buf, up.currentSize) != up.currentSize) { otaBlocked = true; otaMsg = Update.errorString(); }
+  } else if (up.status == UPLOAD_FILE_END && !otaBlocked) {
+    if (Update.end(true)) otaOk = true; else { otaBlocked = true; otaMsg = Update.errorString(); }
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    Update.abort();
+  }
+}
+
 static void hRemove() {
   String n = server.arg("f");
   if (nameOk(n)) SD_MMC.remove(n);
@@ -643,6 +723,9 @@ static void wifiStart() {
   server.on("/", hIndex);
   server.on("/dl", hDownload);
   server.on("/rm", hRemove);
+  server.on("/rmsel", hRemoveSel);
+  server.on("/mv", hRename);
+  server.on("/update", HTTP_POST, hUpdateDone, hUpdateUpload);
   server.on("/set", hSet);
   server.on("/format", hFormat);
   server.begin();
