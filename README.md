@@ -17,11 +17,12 @@ Pins are in `include/config.h`.
 - At 1 Mbaud the link carries at most about 100 kB/s. If INAV wants more, it drops frames itself; the logger cannot fix that.
 
 ## Use
-- A new file `bb_0001.bbl`, `bb_0002.bbl` … is opened when data arrives (the FC arms) and closed 3 s after the data stops.
+- A new file `bb_0001_CraftName.bbl`, `bb_0002_….bbl` … is opened when a blackbox header arrives (the FC arms; INAV and Betaflight) and closed 3 s after the data stops. The craft name comes from the header; streams without a header are ignored (setting **Header check** on the web page).
 - Files under 4 KB (line noise) are deleted automatically.
 - Open the `.bbl` files in INAV Blackbox Explorer.
-- **Settings:** hold BOOT 5 s. Click changes the value, hold 1 s goes to the next item, hold 3 s saves and exits. Items: FC baud rate (115200 to 2470000, default 1000000), close-file time, brightness, screen-off time (never, 30 s, 60 s, 2 min, 5 min; default 60 s). They are kept after power off. Match the baud to INAV Ports tab (UART6 blackbox).
-- Hold BOOT for about 1 s and release to start or stop Wi-Fi (`BBLOG` / `blackbox123`, page `192.168.4.1`) to download or delete logs. Wi-Fi stops by itself when data arrives. Do not download while flying. The page also shows SD usage, a **Settings** form (baud rate, close-file time, brightness; saved and applied at once, not possible while logging), and a **Format SD card** link (two confirmations, erases everything, only works when not logging).
+- **Settings** (FC baud rate, close-file time, header check) are on the Wi-Fi page and are kept after power off. Match the baud to the INAV/Betaflight Ports tab (blackbox UART). There is no on-device menu.
+- **No screen (default build, `HAS_DISPLAY 0` in `include/config.h`):** the LED shows the state. Set `HAS_DISPLAY 1` if the ST7789 screen is fitted; it then shows a status screen and also has brightness and screen-off settings (page and BOOT wake-up, see below).
+- Hold BOOT for about 1 s and release to start or stop Wi-Fi (`BBLOG` / `blackbox123`, page `192.168.4.1`) to download or delete logs. Wi-Fi stops by itself when data arrives. Do not download while flying. The page also shows SD usage, a **Settings** form (baud rate, close-file time, header check; saved and applied at once, not possible while logging), and a **Format SD card** link (two confirmations, erases everything, only works when not logging).
 - Screen: state, file size, rate, buffer fill and peak, dropped bytes, SD errors. Dropped bytes must stay 0.
 
 - **Screen sleep:** the backlight turns off after the set time without a BOOT press (default 60 s). Press BOOT once to wake it; that press does nothing else. Logging and the LED are not affected.
@@ -31,11 +32,13 @@ Pins are in `include/config.h`.
 - short dim-blue tick every 2 s: waiting for the FC
 - green, flickering with received data: logging
 - red and green alternating: logging, but bytes were dropped
-- blue: Wi-Fi download, amber: settings menu
+- purple and green alternating: logging, but the UART reported errors
+- amber, fast blinking: data arrives but no blackbox header (wrong baud rate?)
+- blue: Wi-Fi download
 
 ## Build and flash
 `pio run -t upload`. If the board does not appear, hold BOOT while plugging in USB, then release.
 
 ## Verification status
 - Pins in `include/config.h` (LCD, SD 4-bit, RGB LED, BOOT, backlight on IO48) are checked against the Waveshare ESP32-S3-LCD-1.47 schematic.
-- The firmware compiles, but it has not been run on the hardware. Check on first run: the SD mounts in 4-bit, and the screen colors, inversion and position are right (see the comments in `src/lgfx_cfg.h`).
+- The logging path (UART, buffer, SD, header check, Wi-Fi page) is tested on the board with a USB-serial adapter standing in for the FC and with a built-in self-test. It has not yet been tested with a real flight controller.

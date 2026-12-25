@@ -12,7 +12,9 @@
 #include <driver/gpio.h>
 #include <Preferences.h>
 #include "config.h"
+#if HAS_DISPLAY
 #include "lgfx_cfg.h"
+#endif
 
 #ifdef BBDEBUG
 #define DBG(...) Serial.printf(__VA_ARGS__)
@@ -20,8 +22,12 @@
 #define DBG(...) ((void)0)
 #endif
 
+#if HAS_DISPLAY
 static LGFX lcd;
 static LGFX_Sprite spr(&lcd);
+#else
+static struct { void setBrightness(uint8_t) {} } lcd;   // no screen fitted: the LED and the Wi-Fi page are the interface
+#endif
 static WebServer server(80);
 
 // ---- shared state ----------------------------------------------------------
@@ -45,7 +51,7 @@ static char fwInfo[28] = "";                           // from the log header ("
 static std::atomic<bool> headerCheck{true};            // only start a log when the stream begins with a blackbox header
 static uint64_t cardMB = 0;
 
-// ---- settings (kept in flash, changed from the BOOT-button menu) ----------------
+// ---- settings (kept in flash, changed on the Wi-Fi page) ----------------
 static Preferences prefs;
 static const uint32_t BAUDS[] = {115200, 230400, 250000, 460800, 921600, 1000000, 1500000, 2000000, 2470000};
 static const uint32_t IDLES[] = {2000, 3000, 5000, 10000};          // ms without data -> close file
@@ -59,9 +65,6 @@ static uint8_t iBaud = 5, iIdle = 1, iBright = 2, iSleep = 2;       // indices i
 static bool screenOff = false;                                       // backlight off, BOOT wakes it
 static uint32_t lastActivity = 0;
 static std::atomic<uint32_t> idleCloseMs{3000};
-static bool menuActive = false;
-static uint8_t menuItem = 0;                                         // 0 baud, 1 idle, 2 brightness, 3 screen sleep
-static bool menuDirty = false;
 
 static void settingsLoad() {
   prefs.begin("bblog", false);
@@ -464,6 +467,7 @@ static void hIndex() {
   for (size_t i = 0; i < NB; i++) { s += "<option value=" + String(i) + (i == iBaud ? " selected>" : ">") + String((unsigned long)BAUDS[i]) + "</option>"; }
   s += F("</select></label><label>Close file after no data<select name=idle>");
   for (size_t i = 0; i < NI; i++) { s += "<option value=" + String(i) + (i == iIdle ? " selected>" : ">") + String((unsigned long)(IDLES[i] / 1000)) + " s</option>"; }
+#if HAS_DISPLAY
   s += F("</select></label><label>Screen brightness<select name=bright>");
   for (size_t i = 0; i < NL; i++) { s += "<option value=" + String(i) + (i == iBright ? " selected>" : ">") + String((int)(BRIGHTS[i] * 100 / 255)) + "%</option>"; }
   s += F("</select></label><label>Screen off after<select name=sleep>");
@@ -471,6 +475,7 @@ static void hIndex() {
     String t = SLEEPS[i] == 0 ? String("Never") : (SLEEPS[i] < 60000 ? String((unsigned long)(SLEEPS[i] / 1000)) + " s" : String((unsigned long)(SLEEPS[i] / 60000)) + " min");
     s += "<option value=" + String(i) + (i == iSleep ? " selected>" : ">") + t + "</option>";
   }
+#endif
   s += F("</select></label><label>Header check (only log real blackbox streams)<select name=hdr><option value=1");
   s += headerCheck ? " selected" : "";
   s += F(">On</option><option value=0");
@@ -560,40 +565,7 @@ static void wifiStop() {
 }
 
 // ---- Display ---------------------------------------------------------------------------
-static void drawMenu() {
-  const uint16_t BG = spr.color565(8, 12, 20), DIM = spr.color565(140, 150, 165),
-                 AMBER = spr.color565(255, 190, 40), GREEN = spr.color565(60, 220, 120);
-  spr.fillSprite(BG);
-  spr.setTextDatum(lgfx::top_left);
-  spr.setFont(&lgfx::fonts::Font4);
-  spr.setTextColor(AMBER, BG);
-  spr.drawString("SETTINGS", 6, 4);
-  spr.setFont(&lgfx::fonts::Font2);
-  char b[48];
-  const char* names[4] = {"FC baud rate", "Close file after", "Brightness", "Screen off after"};
-  for (int i = 0; i < 4; i++) {
-    if (i == 0) snprintf(b, sizeof(b), "%lu", (unsigned long)BAUDS[iBaud]);
-    else if (i == 1) snprintf(b, sizeof(b), "%lu s", (unsigned long)(IDLES[iIdle] / 1000));
-    else if (i == 2) snprintf(b, sizeof(b), "%d%%", (int)(BRIGHTS[iBright] * 100 / 255));
-    else if (SLEEPS[iSleep] == 0) snprintf(b, sizeof(b), "never");
-    else snprintf(b, sizeof(b), "%lu s", (unsigned long)(SLEEPS[iSleep] / 1000));
-    int y = 34 + i * 26;
-    bool sel = (i == menuItem);
-    if (sel) spr.fillRect(0, y - 3, 320, 24, spr.color565(30, 45, 70));
-    spr.setTextColor(sel ? 0xFFFFu : DIM, sel ? spr.color565(30, 45, 70) : BG);
-    spr.setTextDatum(lgfx::top_left);
-    spr.drawString(names[i], 10, y);
-    spr.setTextDatum(lgfx::top_right);
-    spr.setTextColor(sel ? GREEN : DIM, sel ? spr.color565(30, 45, 70) : BG);
-    spr.drawString(b, 310, y);
-  }
-  spr.setTextDatum(lgfx::top_left);
-  spr.setTextColor(DIM, BG);
-  spr.setFont(&lgfx::fonts::Font0);
-  spr.drawString("Click: change value   Hold 1 s: next item   Hold 3 s: save", 6, 152);
-  spr.pushSprite(0, 0);
-}
-
+#if HAS_DISPLAY
 static void chip(int x, int w, const char* label, const char* val, uint16_t col) {
   const uint16_t PANEL = spr.color565(18, 26, 40), DIM = spr.color565(120, 135, 160);
   spr.fillRoundRect(x, 122, w, 32, 6, PANEL);
@@ -693,18 +665,22 @@ static void draw(uint32_t rateBps) {
   spr.setFont(&lgfx::fonts::Font0);
   spr.setTextDatum(lgfx::top_left);
   spr.setTextColor(DIM, BG);
-  if (sdOk) snprintf(b, sizeof(b), "SD %llu MB   BOOT: 1s Wi-Fi, 5s menu", (unsigned long long)cardMB);
+  if (sdOk) snprintf(b, sizeof(b), "SD %llu MB   BOOT 1 s: Wi-Fi", (unsigned long long)cardMB);
   else snprintf(b, sizeof(b), "Insert / reseat the SD card");
   spr.drawString(b, 8, 160);
   spr.pushSprite(0, 0);
 }
 
+#endif  // HAS_DISPLAY
+
 // ---- setup / loop -------------------------------------------------------------------------
 // ---- RGB LED status (like OpenLog) ---------------------------------------------------
-//  red blinking  = no SD card          amber        = settings menu
+//  red blinking  = no SD card
 //  blue          = Wi-Fi download      dim blue tick = waiting for the FC
 //  green         = logging, flickers with received data
 //  red/green alternating = logging but bytes were dropped
+//  purple/green alternating = logging with UART errors
+//  amber fast blink = data arriving but no blackbox header (check the baud rate)
 static void ledSet(uint8_t r, uint8_t g, uint8_t b) {
   static uint32_t last = 0xFFFFFFFF;
   uint32_t v = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
@@ -722,13 +698,14 @@ static void ledUpdate(uint32_t now) {
   bool blink = (now / 500) & 1;
   static bool flick = false;
   if (!sdOk) { if (blink) ledSet(L, 0, 0); else ledSet(0, 0, 0); return; }
-  if (menuActive) { ledSet(L, L / 2, 0); return; }
   if (logging) {
     if (dropped.load() > 0 && blink) { ledSet(L, 0, 0); return; }
+    if (uartErrs.load() > 0 && blink) { ledSet(L, 0, L); return; }   // purple: UART errors (bad link or baud)
     if (activity) flick = !flick;
     if (flick) ledSet(0, L, 0); else ledSet(0, L / 6, 0);
     return;
   }
+  if (headerCheck.load() && activity) { if ((now / 150) & 1) ledSet(L, L / 2, 0); else ledSet(0, 0, 0); return; }  // amber fast blink: data but no blackbox header (wrong baud?)
   if (wifiOn) { ledSet(0, 0, L); return; }
   if ((now % 2000) < 100) ledSet(0, 0, L / 4); else ledSet(0, 0, 0);   // waiting: short tick every 2 s
 }
@@ -744,6 +721,7 @@ void setup() {
   headerCheck = false;                      // the generator sends a bare pattern
 #endif
   lastActivity = millis();
+#if HAS_DISPLAY
   lcd.init();
   lcd.setRotation(1);                       // 320 x 172 landscape
   lcd.setBrightness(BRIGHTS[iBright]);
@@ -752,6 +730,7 @@ void setup() {
   spr.createSprite(320, 172);
   spr.fillSprite(0u);
   spr.pushSprite(0, 0);
+#endif
 
   ring = (uint8_t*)heap_caps_malloc(RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!ring) ring = (uint8_t*)malloc(256 * 1024);   // PSRAM missing: tiny fallback
@@ -779,53 +758,26 @@ void loop() {
   static bool pressed = false, holdDone = false;
   uint32_t now = millis();
 
-  // BOOT button:
-  //   normal screen: hold ~1 s and release = Wi-Fi on/off; hold 5 s = settings menu
-  //   in the menu:   click = change value; hold 1 s = next item; hold 3 s = save and exit
+  // BOOT button: hold ~1 s and release = Wi-Fi on/off (settings and logs are on the Wi-Fi page).
+  // With a screen fitted, the first press while the backlight is off only wakes it.
   bool down = digitalRead(PIN_BOOT) == LOW;
   if (down && !pressed) {
     pressed = true; holdDone = false; pressAt = now;
-    if (screenOff) {                                   // this press only wakes the screen
+    if (screenOff) {
       screenOff = false;
       lcd.setBrightness(BRIGHTS[iBright]);
       holdDone = true;
     }
   }
-  if (down || menuActive) lastActivity = now;
+  if (down) lastActivity = now;
   uint32_t held = pressed ? now - pressAt : 0;
-
-  if (menuActive) {
-    if (down && !holdDone && held >= 3000) {            // save and leave
-      holdDone = true;
-      settingsSave();
-      Serial1.updateBaudRate(BAUDS[iBaud]);
-      idleCloseMs = IDLES[iIdle];
-      lcd.setBrightness(BRIGHTS[iBright]);
-      menuActive = false;
-    }
-  } else if (down && !holdDone && held >= 5000) {      // enter menu (never while logging)
-    holdDone = true;
-    if (!logging) { if (wifiOn) wifiStop(); menuActive = true; menuItem = 0; }
-  }
   if (!down && pressed) {                               // button released
     pressed = false;
-    if (!holdDone) {
-      if (menuActive) {
-        if (held >= 1000) menuItem = (menuItem + 1) % 4;            // next item
-        else if (held >= 30) {                                      // change value
-          if (menuItem == 0) iBaud = (iBaud + 1) % NB;
-          else if (menuItem == 1) iIdle = (iIdle + 1) % NI;
-          else if (menuItem == 2) { iBright = (iBright + 1) % NL; lcd.setBrightness(BRIGHTS[iBright]); }
-          else iSleep = (iSleep + 1) % NS;
-        }
-      } else if (held >= 800 && held < 5000) {
-        if (wifiOn) wifiStop();
-        else if (!logging && sdOk) wifiStart();
-      }
+    if (!holdDone && held >= 800) {
+      if (wifiOn) wifiStop();
+      else if (!logging && sdOk) wifiStart();
     }
   }
-  // menu is closed by data arriving (the FC armed) as well: settings stay unsaved then
-  if (menuActive && logging) menuActive = false;
 
   if (logging && wifiOn) wifiStop();
   if (wifiOn) server.handleClient();
@@ -838,13 +790,15 @@ void loop() {
   }
   static uint32_t lastLed = 0;
   if (now - lastLed >= 40) { lastLed = now; ledUpdate(now); }
-  if (!screenOff && SLEEPS[iSleep] && !menuActive && now - lastActivity > SLEEPS[iSleep]) {
+  if (HAS_DISPLAY && !screenOff && SLEEPS[iSleep] && now - lastActivity > SLEEPS[iSleep]) {
     screenOff = true;
     lcd.setBrightness(0);
   }
+#if HAS_DISPLAY
   if (!screenOff && now - lastDraw >= 150) {
     lastDraw = now;
-    if (menuActive) drawMenu(); else draw(rate);
+    draw(rate);
   }
+#endif
   delay(2);
 }

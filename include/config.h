@@ -1,4 +1,8 @@
 #pragma once
+// 1 = the 1.47" ST7789 screen is fitted (status screen, BOOT menu, screen sleep).
+// 0 = no screen: the LED and the Wi-Fi page are the interface (all settings are on the web page).
+#define HAS_DISPLAY    0
+
 // ---- Flight controller link -------------------------------------------
 // FC UART6 TX  ->  PIN_FC_RX   (and common GND). Change if you wire elsewhere.
 #define PIN_FC_RX      1
