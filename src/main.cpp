@@ -686,7 +686,7 @@ static void ledSet(uint8_t r, uint8_t g, uint8_t b) {
   uint32_t v = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
   if (v == last) return;
   last = v;
-  neopixelWrite(PIN_LED, r, g, b);
+  neopixelWrite(PIN_LED, g, r, b);      // this board's LED shows the first value as green and the second as red
 }
 
 static void ledUpdate(uint32_t now) {
